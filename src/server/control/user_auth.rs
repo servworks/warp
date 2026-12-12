@@ -257,6 +257,7 @@ pub struct UserAuthState {
     pub jwks_url: Option<String>,
     pub jwks_refresh_secs: u64,
     pub revocations_url: Option<String>,
+    pub revocations_bearer_token_file: Option<std::path::PathBuf>,
     pub revocation_webhook_secret: Option<Zeroizing<String>>,
     flows: AuthFlows<CliWebScope>,
     ssh_challenge_ips: DashMap<String, (IpAddr, Instant)>,
@@ -279,6 +280,7 @@ impl Default for UserAuthState {
             jwks_url: None,
             jwks_refresh_secs: 300,
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocation_webhook_secret: None,
             flows: AuthFlows::new(),
             ssh_challenge_ips: DashMap::new(),
@@ -298,6 +300,7 @@ impl UserAuthState {
         let mut jwks_url = None;
         let mut jwks_refresh_secs = 300;
         let mut revocations_url = None;
+        let mut revocations_bearer_token_file = None;
         let mut revocation_webhook_secret = None;
 
         if let Some(tok) = &cfg.token {
@@ -341,6 +344,7 @@ impl UserAuthState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            revocations_bearer_token_file = tok.revocations_bearer_token_file.clone();
             require_registered_jti = tok.require_registered_jti;
         }
 
@@ -362,6 +366,7 @@ impl UserAuthState {
             jwks_url,
             jwks_refresh_secs,
             revocations_url,
+            revocations_bearer_token_file,
             revocation_webhook_secret,
             flows: AuthFlows::new(),
             ssh_challenge_ips: DashMap::new(),

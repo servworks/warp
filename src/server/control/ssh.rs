@@ -735,7 +735,8 @@ pub async fn get_ssh_recording_cast_handler(
             );
         };
         let bytes = match s3.get_object(key).await {
-            Ok(b) => b,
+            Ok(Some(b)) => b,
+            Ok(None) => return err(StatusCode::NOT_FOUND, "offloaded recording not found"),
             Err(e) => return internal_err("get_ssh_recording_s3_get", e),
         };
         let actual_sha256 = hex::encode(Sha256::digest(&bytes));

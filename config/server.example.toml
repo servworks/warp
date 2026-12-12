@@ -17,9 +17,24 @@ hs512-secret-file = "/run/credentials/warp.service/token-hs512"
 # mldsa65-pubkey-file = "/etc/warp/token-mldsa65.pub"
 # Optional legacy HS256 secret file (>= 32 bytes, verify-only)
 # hs256-secret-file = "/run/credentials/warp.service/token-hs256"
+# jwks-url = "https://auth.servworks.dev/.well-known/servworks-pq-jwks.json"
+# jwks-refresh-secs = 300
+# revocations-url = "https://auth.servworks.dev/api/v1/revocations"
+# revocations-bearer-token-file = "/run/credentials/warp.service/revocations-token"
+# revocation-webhook-secret-file = "/run/credentials/warp.service/revocation-webhook-secret"
 issuer = "https://auth.servworks.dev/"
 audience = "warp"
 require-registered-jti = false
+
+# Optional generic S3-compatible SSH recording & audit offload (works with silo or any S3 store)
+# [storage.s3]
+# endpoint = "https://silo.example.com:9000"
+# bucket = "warp-archives"
+# prefix = "warp"
+# region = "us-east-1"
+# force-path-style = true
+# credentials-url = "https://silo.example.com:9000/api/v1/auth/s3-credentials"
+# token-file = "/run/credentials/warp.service/s3-token"
 
 [auth.proxy]
 # At least one trust anchor (trusted-proxies, trusted-unix-socket, or proxy-secret-file)

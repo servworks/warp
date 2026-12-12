@@ -148,11 +148,12 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
         let poll_pool = state.pool.clone();
         let cursor_path = revocation_cursor_path(args.database_url_str());
         oath::revocation::spawn_revocation_poller_with_cursor(
-            oath::revocation::RevocationPollerConfig {
-                url: rev_url,
-                bearer_token: None,
-                interval: std::time::Duration::from_secs(30),
-            },
+            oath::revocation::RevocationPollerConfig::new(
+                rev_url,
+                None,
+                state.user_auth.revocations_bearer_token_file.clone(),
+                std::time::Duration::from_secs(30),
+            ),
             cursor_path,
             move |entries| {
                 let pool = poll_pool.clone();

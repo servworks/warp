@@ -6,7 +6,7 @@ use tracing_subscriber::{EnvFilter, prelude::*};
 
 pub fn init(args: &Args) -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warp_control=info,tower_http=info,sqlx=warn"));
+        .unwrap_or_else(|_| EnvFilter::new("warp=info,tower_http=info,sqlx=warn"));
     let use_json = args.json_logs
         || oath::observability::resolve_log_format("WARP") == oath::observability::LogFormat::Json;
     let endpoint = args

@@ -21,7 +21,7 @@ use crate::server::control::ws::run_ws;
 
 pub fn public_router(state: SharedState) -> Router {
     let standard = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(healthz_handler))
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route(
@@ -1019,27 +1019,16 @@ async fn healthz_handler() -> impl IntoResponse {
 
 async fn readyz_handler(State(state): State<SharedState>) -> impl IntoResponse {
     let ok = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
-    if ok {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ready",
-                "service": "warp",
-                "version": env!("CARGO_PKG_VERSION"),
-                "db": true,
-            })),
-        )
+    let mut checks = std::collections::BTreeMap::new();
+    checks.insert("database".into(), if ok { "ok" } else { "error" }.into());
+    let (ready, payload) =
+        oath::observability::ReadyzResponse::new("warp", env!("CARGO_PKG_VERSION"), checks);
+    let status = if ready {
+        StatusCode::OK
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "degraded",
-                "service": "warp",
-                "version": env!("CARGO_PKG_VERSION"),
-                "db": false,
-            })),
-        )
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(payload))
 }
 
 async fn ready_handler(State(state): State<SharedState>) -> impl IntoResponse {

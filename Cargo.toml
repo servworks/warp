@@ -110,7 +110,7 @@ mdns-sd = "0.21"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 netdev = { version = "0.46", default-features = false, features = ["gateway"] }
-oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.0", features = ["full"] }
+oath = { path = "../gate/oath", features = ["full"] }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "tls-ring", "tls-roots"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }

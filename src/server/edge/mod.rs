@@ -271,7 +271,7 @@ impl RunConfig {
 
 fn init_logging(json: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,warp_edge=debug"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,warp=debug"));
     let sub = tracing_subscriber::fmt().with_env_filter(filter);
     let use_json = json
         || oath::observability::resolve_log_format("WARP") == oath::observability::LogFormat::Json;
@@ -443,10 +443,12 @@ async fn load_tls_material(
 )> {
     match (&cfg.cert, &cfg.key, &cfg.acme_domain) {
         (Some(c), Some(k), _) => {
-            let cert =
-                std::fs::read_to_string(c).with_context(|| format!("read cert {}", c.display()))?;
-            let key =
-                std::fs::read_to_string(k).with_context(|| format!("read key {}", k.display()))?;
+            let c_resolved = oath::config::resolve_credential_path(c);
+            let k_resolved = oath::config::resolve_credential_path(k);
+            let cert = std::fs::read_to_string(&c_resolved)
+                .with_context(|| format!("read cert {}", c_resolved.display()))?;
+            let key = std::fs::read_to_string(&k_resolved)
+                .with_context(|| format!("read key {}", k_resolved.display()))?;
             Ok((cert, key, None))
         }
         (None, None, Some(domains_raw)) => {

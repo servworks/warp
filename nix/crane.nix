@@ -10,7 +10,7 @@ let
   nativeBuildInputs = [
     pkgs.buildPackages.pkg-config
     pkgs.installShellFiles
-    pkgs.cmake
+    pkgs.buildPackages.cmake
   ];
   buildInputs = [ ];
   common = {
@@ -24,7 +24,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = false;
+    doCheck = true;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd warp \
         --bash <($out/bin/warp gen-completions bash) \

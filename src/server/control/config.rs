@@ -233,10 +233,19 @@ impl S3StorageConfig {
         let has_ephemeral = self
             .credentials_url
             .as_deref()
-            .is_some_and(|u| u.trim().starts_with("http://") || u.trim().starts_with("https://"));
+            .is_some_and(|u| u.trim().starts_with("http://") || u.trim().starts_with("https://"))
+            && self.token_file.is_some();
+        if self
+            .credentials_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && self.token_file.is_none()
+        {
+            bail!("[storage.s3] credentials_url requires token_file");
+        }
         if !has_static && !has_ephemeral {
             bail!(
-                "[storage.s3] requires either (access_key_file + secret_key_file) or credentials_url"
+                "[storage.s3] requires either (access_key_file + secret_key_file) or (credentials_url + token_file)"
             );
         }
         Ok(())
@@ -279,6 +288,12 @@ pub struct TokenAuthConfig {
     pub revocations_url: Option<String>,
     #[serde(
         default,
+        alias = "revocations_bearer_token_file",
+        rename = "revocations-bearer-token-file"
+    )]
+    pub revocations_bearer_token_file: Option<PathBuf>,
+    #[serde(
+        default,
         alias = "revocation_webhook_secret_file",
         rename = "revocation-webhook-secret-file"
     )]
@@ -305,6 +320,7 @@ impl Default for TokenAuthConfig {
             jwks_url: None,
             jwks_refresh_secs: default_jwks_refresh_secs(),
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocation_webhook_secret_file: None,
             issuer: None,
             audience: None,

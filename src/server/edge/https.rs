@@ -12,7 +12,7 @@ use arc_swap::ArcSwap;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CONNECTION, COOKIE, HOST, HeaderName, HeaderValue, LOCATION,
-    TRANSFER_ENCODING,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{
     HeaderMap, Request as HttpRequest, Response as HttpResponse, StatusCode, Version,
@@ -20,7 +20,8 @@ use axum::http::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -39,10 +40,15 @@ use tokio_rustls::server::TlsStream;
 use zeroize::Zeroizing;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HTTPS: usize = 2048;
+
+pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+fn full_proxy_body(bytes: Bytes) -> ProxyBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
 
 const UNTRUSTED_IDENTITY_HEADERS: &[&str] = &[
     "x-forwarded-preferred-username",
@@ -442,11 +448,11 @@ pub fn sanitize_and_set_forwarding_headers(
     }
 }
 
-fn plain_response(status: StatusCode, body: &'static str) -> HttpResponse<Full<Bytes>> {
+fn plain_response(status: StatusCode, body: &'static str) -> HttpResponse<ProxyBody> {
     HttpResponse::builder()
         .status(status)
         .header("content-type", "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .body(full_proxy_body(Bytes::from_static(body.as_bytes())))
         .expect("static HTTP response")
 }
 
@@ -457,7 +463,7 @@ pub async fn evaluate_proxy_auth(
     host: &str,
     method: &str,
     uri: &str,
-) -> Result<(), Box<HttpResponse<Full<Bytes>>>> {
+) -> Result<(), Box<HttpResponse<ProxyBody>>> {
     let extra_strip: &[HeaderName] = proxy_auth
         .forward_auth
         .as_deref()
@@ -566,7 +572,7 @@ pub async fn evaluate_proxy_auth(
             HttpResponse::builder()
                 .status(StatusCode::FOUND)
                 .header(LOCATION, loc)
-                .body(Full::new(Bytes::new()))
+                .body(full_proxy_body(Bytes::new()))
                 .expect("redirect response"),
         ));
     }
@@ -585,7 +591,7 @@ pub async fn evaluate_proxy_auth(
             builder = builder.header(k, v);
         }
         let resp = builder
-            .body(Full::new(body_bytes))
+            .body(full_proxy_body(body_bytes))
             .unwrap_or_else(|_| plain_response(status, "Auth rejected\n"));
         return Err(Box::new(resp));
     }
@@ -596,13 +602,15 @@ pub async fn evaluate_proxy_auth(
     )))
 }
 
-pub async fn forward_http_request_over_io<IO>(
+pub async fn forward_http_request_over_io<IO, B>(
     upstream_io: IO,
-    mut req: HttpRequest<Full<Bytes>>,
+    mut req: HttpRequest<B>,
     host: &str,
-) -> anyhow::Result<HttpResponse<Full<Bytes>>>
+) -> anyhow::Result<HttpResponse<ProxyBody>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     *req.version_mut() = Version::HTTP_11;
     if !req.headers().contains_key(HOST)
@@ -610,25 +618,39 @@ where
     {
         req.headers_mut().insert(HOST, hv);
     }
+    let wants_upgrade = req.headers().contains_key(UPGRADE);
+    let client_upgrade = wants_upgrade.then(|| hyper::upgrade::on(&mut req));
+
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(upstream_io))
         .await
         .context("upstream HTTP/1.1 handshake")?;
     tokio::spawn(async move {
-        if let Err(e) = conn.await {
+        if let Err(e) = conn.with_upgrades().await {
             tracing::debug!(?e, "upstream HTTP connection ended");
         }
     });
-    let resp = sender
+    let mut resp = sender
         .send_request(req)
         .await
         .context("forward request to upstream")?;
-    let (parts, body) = resp.into_parts();
-    let bytes = body
-        .collect()
-        .await
-        .context("read upstream response body")?
-        .to_bytes();
-    Ok(HttpResponse::from_parts(parts, Full::new(bytes)))
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS
+        && let Some(client_up) = client_upgrade
+    {
+        let upstream_up = hyper::upgrade::on(&mut resp);
+        tokio::spawn(async move {
+            match tokio::try_join!(client_up, upstream_up) {
+                Ok((client_io, upstream_io)) => {
+                    let mut c = TokioIo::new(client_io);
+                    let mut u = TokioIo::new(upstream_io);
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                }
+                Err(e) => {
+                    tracing::debug!(?e, "HTTP upgrade bridge failed");
+                }
+            }
+        });
+    }
+    Ok(resp.map(BodyExt::boxed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,7 +665,7 @@ async fn serve_http_reverse_proxy(
     metrics: EdgeMetrics,
 ) -> anyhow::Result<()> {
     let io = TokioIo::new(tls);
-    let svc = service_fn(move |req: HttpRequest<Incoming>| {
+    let svc = service_fn(move |mut req: HttpRequest<Incoming>| {
         let host = host.clone();
         let tunnel_id = tunnel_id.clone();
         let transport = transport.clone();
@@ -655,26 +677,16 @@ async fn serve_http_reverse_proxy(
             let method = req.method().as_str().to_string();
             let uri = req.uri().to_string();
             let path = req.uri().path().to_string();
+            let trace_ctx = oath::observability::TraceContext::from_headers_or_new(req.headers());
+            if !req.headers().contains_key("traceparent")
+                && let Ok(tp) = HeaderValue::from_str(&trace_ctx.to_header_value())
+            {
+                req.headers_mut()
+                    .insert(HeaderName::from_static("traceparent"), tp);
+            }
 
-            let (mut parts, body) = req.into_parts();
-            let req_bytes = match Limited::new(body, MAX_PROXY_BODY_BYTES).collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
-                    return Ok::<_, hyper::Error>(plain_response(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "Payload Too Large\n",
-                    ));
-                }
-                Err(_) => {
-                    return Ok::<_, hyper::Error>(plain_response(
-                        StatusCode::BAD_REQUEST,
-                        "Bad Request\n",
-                    ));
-                }
-            };
-
-            let effective_host = parts
-                .headers
+            let effective_host = req
+                .headers()
                 .get(HOST)
                 .and_then(|v| v.to_str().ok())
                 .filter(|s| !s.trim().is_empty())
@@ -683,7 +695,7 @@ async fn serve_http_reverse_proxy(
 
             if let Err(auth_resp) = evaluate_proxy_auth(
                 &proxy_auth,
-                &mut parts.headers,
+                req.headers_mut(),
                 peer.ip(),
                 &effective_host,
                 &method,
@@ -704,7 +716,7 @@ async fn serve_http_reverse_proxy(
                         None,
                     );
                 }
-                return Ok(*auth_resp);
+                return Ok::<_, hyper::Error>(*auth_resp);
             }
 
             let upstream_stream = match transport.open_raw().await {
@@ -716,11 +728,13 @@ async fn serve_http_reverse_proxy(
                 }
             };
 
-            let out_req = HttpRequest::from_parts(parts, Full::new(req_bytes));
-            match forward_http_request_over_io(AgentIo(upstream_stream), out_req, &effective_host)
-                .await
+            match forward_http_request_over_io(AgentIo(upstream_stream), req, &effective_host).await
             {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    if let Ok(tp) = HeaderValue::from_str(&trace_ctx.to_header_value()) {
+                        resp.headers_mut()
+                            .insert(HeaderName::from_static("traceparent"), tp);
+                    }
                     let status = resp.status().as_u16() as i32;
                     if let Some(ref client) = control {
                         let latency_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
@@ -746,7 +760,7 @@ async fn serve_http_reverse_proxy(
     });
 
     AutoHttpBuilder::new(TokioExecutor::new())
-        .serve_connection(io, svc)
+        .serve_connection_with_upgrades(io, svc)
         .await
         .map_err(|e| anyhow::anyhow!("edge HTTP reverse proxy error: {e}"))?;
     Ok(())
@@ -1050,5 +1064,109 @@ mod tests {
             Some(("POST".to_string(), "/upload".to_string()))
         );
         assert!(verify_basic_auth(&req, "alice", &hash).await);
+    }
+
+    #[tokio::test]
+    async fn streaming_proxy_supports_chunked_sse_and_http_101_upgrade() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: HttpRequest<Incoming>| async move {
+                        if req.headers().contains_key(UPGRADE) {
+                            let up = hyper::upgrade::on(req);
+                            tokio::spawn(async move {
+                                if let Ok(upgraded) = up.await {
+                                    let mut io = TokioIo::new(upgraded);
+                                    let mut buf = [0u8; 64];
+                                    if let Ok(n) = io.read(&mut buf).await {
+                                        let _ = io.write_all(&buf[..n]).await;
+                                        let _ = io.flush().await;
+                                    }
+                                }
+                            });
+                            return Ok::<_, hyper::Error>(
+                                HttpResponse::builder()
+                                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                                    .header(CONNECTION, "Upgrade")
+                                    .header(UPGRADE, "websocket")
+                                    .body(full_proxy_body(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok(HttpResponse::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(full_proxy_body(Bytes::from_static(
+                                b"data: hello\n\ndata: world\n\n",
+                            )))
+                            .unwrap())
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+
+        let tcp = TcpStream::connect(up_addr).await.unwrap();
+        let sse_req = HttpRequest::builder()
+            .method("GET")
+            .uri("/events")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let sse_resp = forward_http_request_over_io(tcp, sse_req, "app.local")
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let sse_bytes = sse_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&sse_bytes[..], b"data: hello\n\ndata: world\n\n");
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (client_tcp, _) = proxy_listener.accept().await.unwrap();
+            let svc = service_fn(move |req: HttpRequest<Incoming>| async move {
+                let upstream_tcp = TcpStream::connect(up_addr).await.unwrap();
+                Ok::<_, hyper::Error>(
+                    forward_http_request_over_io(upstream_tcp, req, "app.local")
+                        .await
+                        .unwrap(),
+                )
+            });
+            let _ = AutoHttpBuilder::new(TokioExecutor::new())
+                .serve_connection_with_upgrades(TokioIo::new(client_tcp), svc)
+                .await;
+        });
+
+        let c_tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(c_tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let ws_req = HttpRequest::builder()
+            .method("GET")
+            .uri("/ws")
+            .header(HOST, "app.local")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut ws_resp = sender.send_request(ws_req).await.unwrap();
+        assert_eq!(ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(&mut ws_resp).await.unwrap();
+        let mut io = TokioIo::new(upgraded);
+        io.write_all(b"ping-upgrade").await.unwrap();
+        io.flush().await.unwrap();
+        let mut echoed = [0u8; 12];
+        io.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping-upgrade");
     }
 }

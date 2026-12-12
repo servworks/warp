@@ -655,6 +655,8 @@ in
             WARP_CONTROL_URL = cfg.agent.controlUrl;
           };
         serviceConfig = {
+          User = cfg.user;
+          Group = cfg.group;
           NoNewPrivileges = true;
           PrivateTmp = true;
           ProtectSystem = "strict";

@@ -2419,7 +2419,7 @@ async fn healthz_and_readyz_endpoints_return_standard_json() {
     let rz_json = read_json(readyz).await;
     assert_eq!(rz_json["status"], "ready");
     assert_eq!(rz_json["service"], "warp");
-    assert_eq!(rz_json["db"], true);
+    assert_eq!(rz_json["checks"]["database"], "ok");
 }
 
 #[tokio::test]
