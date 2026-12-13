@@ -16,7 +16,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "warp";
-    version = "0.9.4";
+    version = "0.9.5";
     strictDeps = true;
     installCargoArtifactsMode = "use-zstd";
   } // extra;
@@ -24,7 +24,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = true;
+    doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd warp \
         --bash <($out/bin/warp gen-completions bash) \

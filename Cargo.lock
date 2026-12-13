@@ -8428,7 +8428,7 @@ dependencies = [
 
 [[package]]
 name = "warp"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
