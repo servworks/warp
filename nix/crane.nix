@@ -27,9 +27,9 @@ in {
     doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd warp \
-        --bash <($out/bin/warp gen-completions bash) \
-        --zsh <($out/bin/warp gen-completions zsh) \
-        --fish <($out/bin/warp gen-completions fish)
+        --bash <($out/bin/warp system completions bash) \
+        --zsh <($out/bin/warp system completions zsh) \
+        --fish <($out/bin/warp system completions fish)
     '';
     meta.mainProgram = "warp";
   });

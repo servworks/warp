@@ -3,7 +3,6 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use clap_complete::Shell;
 use oath::cli::{
     AuthLoginArgs, AuthLogoutArgs, GlobalArgs, emit_output, exit_code_for_error, print_completions,
     print_kv, run_standard_login, run_standard_logout,
@@ -123,8 +122,6 @@ enum Command {
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
     Whoami,
-    #[command(name = "gen-completions", hide = true)]
-    GenCompletions { shell: Shell },
 }
 
 fn main() -> ExitCode {
@@ -191,8 +188,7 @@ async fn async_main() -> Result<()> {
     #[cfg(not(windows))]
     let cli = Cli::parse();
 
-    if let Command::GenCompletions { shell }
-    | Command::System {
+    if let Command::System {
         command: SystemCommand::Completions { shell },
     } = cli.command
     {
@@ -243,7 +239,6 @@ async fn async_main() -> Result<()> {
         }
         Command::Logout(args) => run_standard_logout(WARP_APP, g, &args).await,
         Command::Whoami => cmds_auth::run_whoami(g).await,
-        Command::GenCompletions { .. } => unreachable!(),
     }
 }
 
@@ -423,7 +418,6 @@ mod tests {
             &["warp", "system", "snapshot", "--json"],
             &["warp", "system", "schema"],
             &["warp", "system", "completions", "bash"],
-            &["warp", "gen-completions", "zsh"],
         ];
         for argv in cases {
             Cli::try_parse_from(*argv)

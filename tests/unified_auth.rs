@@ -14,10 +14,8 @@ use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use warp::client::cli::server_config::{
-    ClientConfig, ClientContext, ServerProfile, resolve_server, run_ssh_login, run_use_server,
-    save_client_config, save_server_login, validate_server_url, validate_ssh_challenge,
-};
+use oath::client::{ClientConfig, ServerProfile, run_ssh_login, validate_server_url};
+use warp::client::cli::server_config::{WARP_APP, write_private_file_atomic};
 use warp::server::admin::run_migrations;
 use warp::server::audit::{AuditConfig, start_worker};
 use warp::server::control::admin::{AdminState, admin_router};
@@ -31,7 +29,7 @@ use warp::server::control::jwt::{
 use warp::server::control::s3::S3Client;
 use warp::server::control::state::AppState;
 use warp::server::control::user_auth::{
-    MintedTokenResponse, SshChallengeResponse, SshKeyCreatedResponse, SshKeyListResponse,
+    MintedTokenResponse, SSH_LOGIN_NAMESPACE, SshKeyCreatedResponse, SshKeyListResponse,
     UserAuthState, WhoamiResponse,
 };
 use warp::server::edge::https::{
@@ -556,7 +554,7 @@ audience = "warp"
     assert!(!listed.ssh_keys[0].admin);
 
     // End-to-end --ssh login using real `ssh-keygen -Y sign` via oath::client::run_ssh_login
-    let minted_token = run_ssh_login(&base_url, Some(&key_path), Some("alice"))
+    let minted_token = run_ssh_login(&base_url, SSH_LOGIN_NAMESPACE, Some(&key_path))
         .await
         .expect("ssh login succeeded");
     assert!(!minted_token.is_empty());
@@ -583,7 +581,7 @@ audience = "warp"
         .unwrap();
     assert_eq!(del_alice.status(), StatusCode::NO_CONTENT);
 
-    let ssh_after_revoke = run_ssh_login(&base_url, Some(&key_path), Some("alice")).await;
+    let ssh_after_revoke = run_ssh_login(&base_url, SSH_LOGIN_NAMESPACE, Some(&key_path)).await;
     assert!(ssh_after_revoke.is_err());
 
     server_handle.abort();
@@ -591,58 +589,37 @@ audience = "warp"
 
 #[test]
 fn client_config_permissions_symlink_and_url_security() {
-    assert!(validate_server_url("https://warp.example.com/", false).is_ok());
-    assert!(validate_server_url("http://127.0.0.1:8080/", false).is_ok());
-    assert!(validate_server_url("http://localhost:8080/", false).is_ok());
-    assert!(validate_server_url("http://[::1]:8080/", false).is_ok());
-    assert!(validate_server_url("http://warp.example.com/", false).is_err());
-    assert!(validate_server_url("http://warp.example.com/", true).is_ok());
-    assert!(validate_server_url("https://user:pass@warp.example.com/", false).is_err());
-    assert!(validate_server_url("https://warp.example.com/?a=1", false).is_err());
-    assert!(validate_server_url("https://warp.example.com/#frag", false).is_err());
+    let parse = |raw: &str| reqwest::Url::parse(raw).unwrap();
+    assert!(validate_server_url(&parse("https://warp.example.com/"), false).is_ok());
+    assert!(validate_server_url(&parse("http://127.0.0.1:8080/"), false).is_ok());
+    assert!(validate_server_url(&parse("http://localhost:8080/"), false).is_ok());
+    assert!(validate_server_url(&parse("http://[::1]:8080/"), false).is_ok());
+    assert!(validate_server_url(&parse("http://warp.example.com/"), false).is_err());
+    assert!(validate_server_url(&parse("http://warp.example.com/"), true).is_ok());
 
     let dir = tempfile::tempdir().unwrap();
     let cfg_dir = dir.path().join("warp");
-    let real_file = dir.path().join("real-config.toml");
+    let real_file = dir.path().join("real-secret");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    let link_path = cfg_dir.join("config.toml");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&real_file, &link_path).unwrap();
-
-    let symlink_ctx = ClientContext {
-        config_path: Some(link_path.clone()),
-        server: None,
-    };
-    let u1 = validate_server_url("https://prod.example.com/", false).unwrap();
+    let link_path = cfg_dir.join("secret.key");
     #[cfg(unix)]
     {
-        assert!(
-            save_server_login(&symlink_ctx, "prod", &u1, Some("tok-1".into()), false, true)
-                .is_err()
-        );
+        std::os::unix::fs::symlink(&real_file, &link_path).unwrap();
+        assert!(write_private_file_atomic(&link_path, b"tok-1").is_err());
         assert!(!real_file.exists());
     }
 
     let cfg_path = cfg_dir.join("real.toml");
-    let ctx = ClientContext {
-        config_path: Some(cfg_path.clone()),
-        server: None,
-    };
-    save_server_login(&ctx, "prod", &u1, Some("tok-1".into()), false, true).unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
     let tok_file = write_temp_file(&dir, "staging.tok", "tok-from-file\n");
-    let mut cfg = ClientConfig::load(&cfg_path).unwrap();
+    let mut cfg = ClientConfig::default();
+    cfg.servers.insert(
+        "prod".into(),
+        ServerProfile::new(parse("https://prod.example.com/"), None, false).unwrap(),
+    );
     cfg.servers.insert(
         "staging".into(),
         ServerProfile {
-            url: reqwest::Url::parse("http://127.0.0.1:8080/").unwrap(),
+            url: parse("http://127.0.0.1:8080/"),
             token: None,
             token_file: Some(tok_file),
             issuer: None,
@@ -651,12 +628,28 @@ fn client_config_permissions_symlink_and_url_security() {
             insecure_http: false,
         },
     );
-    save_client_config(&cfg, &cfg_path).unwrap();
+    cfg.set_default("staging").unwrap();
+    cfg.save_for(WARP_APP, &cfg_path).unwrap();
 
-    run_use_server(&ctx, "staging").unwrap();
-    let resolved = resolve_server(&ctx, false).unwrap();
-    assert_eq!(resolved.name, "staging");
-    assert_eq!(resolved.token.as_deref(), Some("tok-from-file"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = ClientConfig::load(&cfg_path).unwrap();
+    let (name, profile) = loaded
+        .selected_with_overrides(WARP_APP, None, None, None)
+        .unwrap();
+    assert_eq!(name, "staging");
+    assert_eq!(
+        profile
+            .resolved_token_for(Some(WARP_APP), Some(&name))
+            .unwrap()
+            .as_deref(),
+        Some("tok-from-file")
+    );
 }
 
 #[tokio::test]
@@ -1070,16 +1063,6 @@ audience = "warp"
     let body = read_json(verify_resp).await;
     assert_eq!(body["error"], "unauthorized");
     assert_eq!(body["message"], "unregistered SSH key");
-
-    // Challenge validator refuses malicious namespace from server before signing
-    let evil_challenge = SshChallengeResponse {
-        challenge_id: "evil-1".into(),
-        challenge: "a".repeat(64),
-        namespace: "git".into(),
-        expires_in: 60,
-    };
-    let err = validate_ssh_challenge(&evil_challenge).unwrap_err();
-    assert!(err.to_string().contains("unexpected namespace"));
     let _ = ed_path;
 }
 

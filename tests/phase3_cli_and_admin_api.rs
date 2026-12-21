@@ -16,7 +16,7 @@ use sqlx::SqlitePool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use warp::client::cli::server_config::run_ssh_login;
+use oath::client::run_ssh_login;
 use warp::server::admin::run_migrations;
 use warp::server::audit::{AuditConfig, start_worker};
 use warp::server::control::admin::{AdminState, admin_router};
@@ -29,7 +29,7 @@ use warp::server::control::jwt::{
 };
 use warp::server::control::service_auth::{HDR_NONCE, HDR_SIGNATURE, HDR_TIMESTAMP, ServiceAuth};
 use warp::server::control::state::AppState;
-use warp::server::control::user_auth::{SshKeyCreatedResponse, UserAuthState};
+use warp::server::control::user_auth::{SSH_LOGIN_NAMESPACE, SshKeyCreatedResponse, UserAuthState};
 
 const TEST_SERVICE_SECRET: &str =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -782,7 +782,7 @@ async fn ssh_key_parent_jti_revocation_cascade_expiry_and_subset_check() {
     let created: SshKeyCreatedResponse = resp.json().await.unwrap();
 
     // Real SSH login works before parent_jti is revoked.
-    let minted = run_ssh_login(&base_url, Some(&key_path), Some("alice"))
+    let minted = run_ssh_login(&base_url, SSH_LOGIN_NAMESPACE, Some(&key_path))
         .await
         .expect("ssh login works while parent_jti active");
     assert!(!minted.is_empty());
@@ -796,7 +796,7 @@ async fn ssh_key_parent_jti_revocation_cascade_expiry_and_subset_check() {
         .unwrap();
     assert_eq!(revoke.status(), StatusCode::OK);
 
-    let after_parent_revoke = run_ssh_login(&base_url, Some(&key_path), Some("alice")).await;
+    let after_parent_revoke = run_ssh_login(&base_url, SSH_LOGIN_NAMESPACE, Some(&key_path)).await;
     assert!(
         after_parent_revoke.is_err(),
         "ssh_verify must reject keys whose parent_jti was revoked"
@@ -808,7 +808,7 @@ async fn ssh_key_parent_jti_revocation_cascade_expiry_and_subset_check() {
         .execute(&state.pool)
         .await
         .unwrap();
-    let after_expiry = run_ssh_login(&base_url, Some(&key_path), Some("alice")).await;
+    let after_expiry = run_ssh_login(&base_url, SSH_LOGIN_NAMESPACE, Some(&key_path)).await;
     assert!(
         after_expiry.is_err(),
         "ssh_verify must reject keys with past expires_at"
