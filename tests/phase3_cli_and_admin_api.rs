@@ -1859,3 +1859,517 @@ async fn token_hardening_audiences_atomic_rotation_and_transitive_parent_jti() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn purge_expired_ephemera_preserves_referenced_parent_jti_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let (auth_cfg, _signer) = build_auth_fixture(&dir);
+    let state = make_app_state(auth_cfg).await;
+    let now = Timestamp::now().as_second();
+
+    // Seed an expired revoked root -> expired mid -> unexpired child token chain.
+    for (jti, exp, rev, parent) in [
+        ("tok-root", now - 120, 1, None),
+        ("tok-mid", now - 60, 0, Some("tok-root")),
+        ("tok-leaf", now + 3600, 0, Some("tok-mid")),
+        // Expired revoked root referenced by an active SSH key.
+        ("ssh-root", now - 120, 1, None),
+        ("ssh-parent", now - 60, 0, Some("ssh-root")),
+        // Expired parent referenced only by an expired SSH key (must be purged).
+        ("dead-ssh-parent", now - 60, 1, None),
+        // Unreferenced expired token (must be purged).
+        ("orphan-expired", now - 60, 0, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at, parent_jti) \
+             VALUES ($1, 't', 'alice', $2, $3, $4, $5)",
+        )
+        .bind(jti)
+        .bind(exp)
+        .bind(rev)
+        .bind(now - 300)
+        .bind(parent)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO user_ssh_keys \
+         (id, subject, name, public_key, fingerprint, permissions_json, admin, created_at, parent_jti, expires_at) \
+         VALUES ('k-active', 'alice', 'active', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIactive', 'SHA256:active', '{}', 0, $1, 'ssh-parent', $2), \
+                ('k-expired', 'alice', 'expired', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexpired', 'SHA256:expired', '{}', 0, $1, 'dead-ssh-parent', $3)",
+    )
+    .bind(now - 300)
+    .bind(now + 3600)
+    .bind(now - 10)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    state.purge_expired_ephemera().await.unwrap();
+
+    let remaining: Vec<(String,)> = sqlx::query_as("SELECT jti FROM auth_tokens ORDER BY jti")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    let remaining_ids: Vec<&str> = remaining.iter().map(|(s,)| s.as_str()).collect();
+    assert_eq!(
+        remaining_ids,
+        vec!["ssh-parent", "ssh-root", "tok-leaf", "tok-mid", "tok-root"]
+    );
+    assert!(
+        warp::server::control::user_auth::is_jti_revoked_chain(&state.pool, "tok-leaf")
+            .await
+            .unwrap()
+    );
+    assert!(
+        warp::server::control::user_auth::is_jti_revoked_chain(&state.pool, "ssh-parent")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn rotate_legacy_token_without_stored_permissions_fails_closed_unless_self() {
+    let dir = tempfile::tempdir().unwrap();
+    let (auth_cfg, signer) = build_auth_fixture(&dir);
+    let state = make_app_state(auth_cfg).await;
+    let app = public_router(state.clone());
+
+    let now = unix_now() as i64;
+    let admin_tok = mint_test_jwt(&signer, "admin", "jti-legacy-admin", true, None);
+    let mut org_rw = BTreeMap::new();
+    org_rw.insert(
+        "acme".to_string(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let legacy_jti = "jti-pre0005-legacy";
+    let legacy_tok = mint_test_jwt(
+        &signer,
+        "alice",
+        legacy_jti,
+        false,
+        Some(WarpAccess {
+            orgs: org_rw.clone(),
+            networks: BTreeMap::new(),
+        }),
+    );
+    let other_alice_tok = mint_test_jwt(
+        &signer,
+        "alice",
+        "jti-alice-other",
+        false,
+        Some(WarpAccess {
+            orgs: org_rw,
+            networks: BTreeMap::new(),
+        }),
+    );
+
+    // Insert pre-0005 row with permissions_json = NULL and admin = 0.
+    sqlx::query(
+        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at, admin, permissions_json) \
+         VALUES ($1, 'legacy', 'alice', $2, 0, $3, 0, NULL)",
+    )
+    .bind(legacy_jti)
+    .bind(now + 3600)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    // Non-self rotation by admin and by another token of same subject must return 409 without revoking.
+    for (label, tok) in [("admin", &admin_tok), ("other-alice", &other_alice_tok)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tokens/{legacy_jti}/rotate"))
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "non-self {label}");
+        let rev: i64 = sqlx::query_scalar("SELECT revoked FROM auth_tokens WHERE jti = $1")
+            .bind(legacy_jti)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            rev, 0,
+            "legacy token must remain active after 409 ({label})"
+        );
+    }
+
+    // Self-rotation preserves verified JWT claims and persists them to the replacement row.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{legacy_jti}/rotate"))
+                .header("Authorization", format!("Bearer {legacy_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rotated = read_json(resp).await;
+    let new_tok = rotated["token"].as_str().unwrap().to_string();
+    let new_jti = rotated["jti"].as_str().unwrap().to_string();
+
+    let (stored_admin, stored_perms): (i64, Option<String>) =
+        sqlx::query_as("SELECT admin, permissions_json FROM auth_tokens WHERE jti = $1")
+            .bind(&new_jti)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_admin, 0);
+    let parsed: WarpAccess = serde_json::from_str(stored_perms.as_deref().unwrap()).unwrap();
+    assert!(parsed.orgs.get("acme").is_some_and(|p| p.read && p.write));
+
+    let verified = signer.verify(&new_tok).unwrap();
+    assert!(!verified.servworks.admin);
+    assert!(
+        verified
+            .servworks
+            .warp
+            .as_ref()
+            .and_then(|w| w.orgs.get("acme"))
+            .is_some_and(|p| p.read && p.write)
+    );
+
+    // Self-rotation of a legacy admin token preserves admin=true.
+    let legacy_admin_jti = "jti-pre0005-admin";
+    let legacy_admin_tok = mint_test_jwt(&signer, "root", legacy_admin_jti, true, None);
+    sqlx::query(
+        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at, admin, permissions_json) \
+         VALUES ($1, 'legacy-admin', 'root', $2, 0, $3, 0, NULL)",
+    )
+    .bind(legacy_admin_jti)
+    .bind(now + 3600)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{legacy_admin_jti}/rotate"))
+                .header("Authorization", format!("Bearer {legacy_admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rotated_admin = read_json(resp).await;
+    let new_admin_tok = rotated_admin["token"].as_str().unwrap();
+    let verified_admin = signer.verify(new_admin_tok).unwrap();
+    assert!(verified_admin.servworks.admin);
+}
+
+#[tokio::test]
+async fn network_scoped_write_authz_and_deleted_device_ssh_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let (auth_cfg, signer) = build_auth_fixture(&dir);
+    let state = make_app_state(auth_cfg).await;
+    let app = public_router(state.clone());
+
+    let admin_tok = mint_test_jwt(&signer, "admin", "jti-netw-admin", true, None);
+
+    // Seed org acme with two networks (net-a, net-b) and one device in net-a.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/orgs")
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "Acme", "slug": "acme" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let org_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let mut net_ids = std::collections::HashMap::new();
+    for name in ["net-a", "net-b"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/networks")
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "org": "acme", "name": name }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        net_ids.insert(
+            name,
+            read_json(resp).await["id"].as_str().unwrap().to_string(),
+        );
+    }
+    let net_a = net_ids["net-a"].clone();
+    let net_b = net_ids["net-b"].clone();
+    let ep_a = "c".repeat(64);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/devices/register")
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "endpoint_id": ep_a,
+                        "organization_id": "acme",
+                        "network_id": net_a,
+                        "hostname": "box-a"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/tunnels")
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "endpoint": ep_a, "local_port": 8080, "subdomain": "neta-app" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let tid = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    // Mint a network-scoped write token for net-a only (no org permissions).
+    let mut net_a_rw = BTreeMap::new();
+    net_a_rw.insert(
+        net_a.clone(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let net_a_tok = mint_test_jwt(
+        &signer,
+        "net-a-writer",
+        "jti-neta-rw",
+        false,
+        Some(WarpAccess {
+            orgs: BTreeMap::new(),
+            networks: net_a_rw,
+        }),
+    );
+
+    // Network-scoped token can add AND delete tunnel rules on net-a's tunnel.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/tunnels/{tid}/rules"))
+                .header("Authorization", format!("Bearer {net_a_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "kind": "path", "match_pattern": "/v1/*", "target_port": 8081 })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let rule_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/admin/tunnels/rules/{rule_id}"))
+                .header("Authorization", format!("Bearer {net_a_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Network-scoped token can create & delete group, posture rule, policy, and SSH policy in net-a.
+    for (create_uri, delete_prefix, body) in [
+        (
+            "/api/v1/admin/groups",
+            "/api/v1/admin/groups",
+            json!({ "org": "acme", "network": net_a, "name": "grp-a", "endpoints": [ep_a] }),
+        ),
+        (
+            "/api/v1/admin/posture/rules",
+            "/api/v1/admin/posture/rules",
+            json!({ "org": "acme", "network": net_a, "name": "pos-a", "expression": "true" }),
+        ),
+        (
+            "/api/v1/admin/policies",
+            "/api/v1/admin/policies",
+            json!({ "org": "acme", "network": net_a, "name": "pol-a", "action": "allow", "src": "*", "dst": "*" }),
+        ),
+        (
+            "/api/v1/admin/ssh-policies",
+            "/api/v1/admin/ssh-policies",
+            json!({ "org": "acme", "network": net_a, "name": "ssh-a", "src": "*", "dst": "*" }),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(create_uri)
+                    .header("Authorization", format!("Bearer {net_a_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "create {create_uri}");
+        let created_id = read_json(resp).await["id"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("{delete_prefix}/{created_id}"))
+                    .header("Authorization", format!("Bearer {net_a_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "delete {delete_prefix}");
+    }
+
+    // Same net-a token is rejected with 403 when targeting net-b.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/policies")
+                .header("Authorization", format!("Bearer {net_a_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "org": "acme", "network": net_b, "name": "pol-b", "action": "allow", "src": "*", "dst": "*" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // kill_ssh_session falls back to org write authz when dst_endpoint_id is already deleted.
+    let mut org_rw = BTreeMap::new();
+    org_rw.insert(
+        "acme".to_string(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let org_rw_tok = mint_test_jwt(
+        &signer,
+        "acme-writer",
+        "jti-acme-org-rw",
+        false,
+        Some(WarpAccess {
+            orgs: org_rw,
+            networks: BTreeMap::new(),
+        }),
+    );
+    let orphan_sid = uuid::Uuid::now_v7();
+    let deleted_ep = "d".repeat(64);
+    sqlx::query(
+        "INSERT INTO ssh_sessions (id, organization_id, network_id, src_endpoint_id, dst_endpoint_id, target_user, status) \
+         VALUES ($1, $2, $3, $4, $4, 'root', 'active')",
+    )
+    .bind(orphan_sid.to_string())
+    .bind(&org_id)
+    .bind(&net_a)
+    .bind(&deleted_ep)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    // Non-org network-only token gets 403 on deleted-device SSH session kill.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/ssh-sessions/{orphan_sid}/kill"))
+                .header("Authorization", format!("Bearer {net_a_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Org-write token succeeds instead of getting 404.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/ssh-sessions/{orphan_sid}/kill"))
+                .header("Authorization", format!("Bearer {org_rw_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let killed_status: String = sqlx::query_scalar("SELECT status FROM ssh_sessions WHERE id = $1")
+        .bind(orphan_sid.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(killed_status, "killed");
+}

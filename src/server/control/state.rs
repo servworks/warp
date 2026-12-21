@@ -133,8 +133,24 @@ impl AppState {
 
         let now_unix = jiff::Timestamp::now().as_second();
         let auth_tokens = sqlx::query(
-            "DELETE FROM auth_tokens \
-             WHERE expires_at > 0 AND expires_at < $1",
+            "WITH RECURSIVE keep(jti) AS ( \
+                 SELECT parent_jti FROM ( \
+                     SELECT parent_jti FROM auth_tokens \
+                     WHERE parent_jti IS NOT NULL AND parent_jti <> '' \
+                       AND (expires_at = 0 OR expires_at >= $1) \
+                     UNION \
+                     SELECT parent_jti FROM user_ssh_keys \
+                     WHERE parent_jti IS NOT NULL AND parent_jti <> '' \
+                       AND (expires_at IS NULL OR expires_at = 0 OR expires_at >= $1) \
+                 ) \
+                 UNION \
+                 SELECT t.parent_jti FROM auth_tokens t \
+                 JOIN keep k ON t.jti = k.jti \
+                 WHERE t.parent_jti IS NOT NULL AND t.parent_jti <> '' \
+             ) \
+             DELETE FROM auth_tokens \
+             WHERE expires_at > 0 AND expires_at < $1 \
+               AND jti NOT IN (SELECT jti FROM keep)",
         )
         .bind(now_unix)
         .execute(&self.pool)

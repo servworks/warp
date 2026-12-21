@@ -379,7 +379,13 @@ pub async fn run_ssh_key_revoke(ctx: &ClientContext, id: &str, json: bool) -> Re
     let key_id = uuid::Uuid::parse_str(id).with_context(|| format!("invalid SSH key id {id:?}"))?;
     let resolved = resolve_server(ctx, false)?;
     let client = build_http_client()?;
-    let url = endpoint_url(&resolved.url, &format!("/api/v1/auth/ssh-keys/{key_id}"))?;
+    let url = endpoint_url(
+        &resolved.url,
+        &format!(
+            "/api/v1/auth/ssh-keys/{}",
+            encode_uri_component(&key_id.to_string())
+        ),
+    )?;
     let mut req = client.delete(url);
     if let Some(tok) = &resolved.token {
         req = req.header(AUTHORIZATION, format!("Bearer {tok}"));

@@ -425,27 +425,6 @@ async fn verify_org_network(
 }
 
 #[allow(clippy::result_large_err)]
-async fn verify_endpoint_in_org(
-    pool: &sqlx::SqlitePool,
-    org_id: &str,
-    endpoint_id: &str,
-) -> Result<(), Response> {
-    let ep_org: Option<String> =
-        sqlx::query_scalar("SELECT organization_id FROM devices WHERE endpoint_id = $1")
-            .bind(endpoint_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| db_err("verify_endpoint_in_org", e))?;
-    if ep_org.as_deref() != Some(org_id) {
-        return Err(json_error(
-            StatusCode::NOT_FOUND,
-            format!("endpoint not found in organization: {endpoint_id}"),
-        ));
-    }
-    Ok(())
-}
-
-#[allow(clippy::result_large_err)]
 async fn verify_endpoint_in_network(
     pool: &sqlx::SqlitePool,
     org_id: &str,
@@ -1198,13 +1177,22 @@ async fn rotate_token(
         Err((c, m)) => return json_error(c, m),
     }
 
-    let target_admin = existing.admin != 0;
-    let target_perms: WarpAccess = match existing.permissions_json.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
-            Ok(p) => p,
+    let (target_admin, target_perms): (bool, WarpAccess) = if let Some(raw) = existing
+        .permissions_json
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        match serde_json::from_str(raw) {
+            Ok(p) => (existing.admin != 0, p),
             Err(e) => return db_err("rotate_token_perms_parse", e),
-        },
-        _ => WarpAccess::default(),
+        }
+    } else if caller.jti.as_deref() == Some(jti.as_str()) {
+        (caller.admin, caller.permissions.clone())
+    } else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "legacy token lacks stored permissions; mint a new token instead",
+        );
     };
     if !caller.admin {
         if target_admin {
@@ -2067,23 +2055,38 @@ async fn create_group(
         Ok(o) => o,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
-        return r;
-    }
-    let net_id = match extended::resolve_org_network(&state.pool, &org_id, req.network).await {
-        Ok(n) => n,
-        Err(e) => {
-            let msg = e.to_string();
-            let code = if msg.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return json_error(code, msg);
+    let net_id = match req.network {
+        Some(net) => {
+            if let Err(r) = verify_org_network(&state.pool, &org_id, net).await {
+                return r;
+            }
+            if let Err(r) =
+                require_network_access(&state, &id, &org_id, &net.to_string(), true, false).await
+            {
+                return r;
+            }
+            net
+        }
+        None => {
+            if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+                return r;
+            }
+            match extended::resolve_org_network(&state.pool, &org_id, None).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let code = if msg.contains("not found") {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    return json_error(code, msg);
+                }
+            }
         }
     };
     for ep in &req.endpoints {
-        if let Err(r) = verify_endpoint_in_org(&state.pool, &org_id, ep).await {
+        if let Err(r) = verify_endpoint_in_network(&state.pool, &org_id, net_id, ep).await {
             return r;
         }
     }
@@ -3413,12 +3416,16 @@ async fn create_posture_rule(
         Ok(o) => o,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
-        return r;
-    }
-    if let Some(net) = req.network
-        && let Err(r) = verify_org_network(&state.pool, &org_id, net).await
-    {
+    if let Some(net) = req.network {
+        if let Err(r) = verify_org_network(&state.pool, &org_id, net).await {
+            return r;
+        }
+        if let Err(r) =
+            require_network_access(&state, &id, &org_id, &net.to_string(), true, false).await
+        {
+            return r;
+        }
+    } else if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
         return r;
     }
     let assertions = serde_json::to_string(&json!({
@@ -3471,19 +3478,24 @@ async fn delete_posture_rule(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let existing: Option<(String,)> =
-        match sqlx::query_as("SELECT organization_id FROM posture_definitions WHERE id = $1")
-            .bind(pid.to_string())
-            .fetch_optional(&state.pool)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return db_err("delete_posture_rule_lookup", e),
-        };
-    let Some((org_id,)) = existing else {
+    let existing: Option<(String, Option<String>)> = match sqlx::query_as(
+        "SELECT organization_id, network_id FROM posture_definitions WHERE id = $1",
+    )
+    .bind(pid.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err("delete_posture_rule_lookup", e),
+    };
+    let Some((org_id, net_id)) = existing else {
         return json_error(StatusCode::NOT_FOUND, "posture rule not found");
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+    if let Some(ref net) = net_id {
+        if let Err(r) = require_network_access(&state, &id, &org_id, net, true, false).await {
+            return r;
+        }
+    } else if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
         return r;
     }
     if let Err(e) = sqlx::query("DELETE FROM posture_definitions WHERE id = $1")
@@ -4460,19 +4472,21 @@ async fn delete_tunnel_rule(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let existing: Option<(String,)> =
-        match sqlx::query_as("SELECT organization_id FROM tunnel_routing_rules WHERE id = $1")
-            .bind(rid.to_string())
-            .fetch_optional(&state.pool)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return db_err("delete_tunnel_rule_lookup", e),
-        };
-    let Some((org_id,)) = existing else {
+    let existing: Option<(String, String)> = match sqlx::query_as(
+        "SELECT t.organization_id, t.network_id FROM tunnel_routing_rules r \
+         JOIN tunnels t ON t.id = r.tunnel_id WHERE r.id = $1",
+    )
+    .bind(rid.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return db_err("delete_tunnel_rule_lookup", e),
+    };
+    let Some((org_id, net_id)) = existing else {
         return json_error(StatusCode::NOT_FOUND, "tunnel rule not found");
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+    if let Err(r) = require_network_access(&state, &id, &org_id, &net_id, true, false).await {
         return r;
     }
     if let Err(e) = sqlx::query("DELETE FROM tunnel_routing_rules WHERE id = $1")
@@ -5135,12 +5149,16 @@ async fn create_policy(
         Ok(o) => o,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
-        return r;
-    }
-    if let Some(net) = req.network
-        && let Err(r) = verify_org_network(&state.pool, &org_id, net).await
-    {
+    if let Some(net) = req.network {
+        if let Err(r) = verify_org_network(&state.pool, &org_id, net).await {
+            return r;
+        }
+        if let Err(r) =
+            require_network_access(&state, &id, &org_id, &net.to_string(), true, false).await
+        {
+            return r;
+        }
+    } else if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
         return r;
     }
     let scope = if req.network.is_some() {
@@ -5205,8 +5223,8 @@ async fn delete_policy(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let existing: Option<(String,)> =
-        match sqlx::query_as("SELECT organization_id FROM policies WHERE id = $1")
+    let existing: Option<(String, Option<String>)> =
+        match sqlx::query_as("SELECT organization_id, network_id FROM policies WHERE id = $1")
             .bind(pid.to_string())
             .fetch_optional(&state.pool)
             .await
@@ -5214,10 +5232,14 @@ async fn delete_policy(
             Ok(r) => r,
             Err(e) => return db_err("delete_policy_lookup", e),
         };
-    let Some((org_id,)) = existing else {
+    let Some((org_id, net_id)) = existing else {
         return json_error(StatusCode::NOT_FOUND, "policy not found");
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+    if let Some(ref net) = net_id {
+        if let Err(r) = require_network_access(&state, &id, &org_id, net, true, false).await {
+            return r;
+        }
+    } else if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
         return r;
     }
     if let Err(e) = sqlx::query("DELETE FROM policies WHERE id = $1")
@@ -5469,19 +5491,34 @@ async fn create_ssh_policy(
         Ok(o) => o,
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
-    if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
-        return r;
-    }
-    let net_id = match extended::resolve_org_network(&state.pool, &org_id, req.network).await {
-        Ok(n) => n,
-        Err(e) => {
-            let msg = e.to_string();
-            let code = if msg.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return json_error(code, msg);
+    let net_id = match req.network {
+        Some(net) => {
+            if let Err(r) = verify_org_network(&state.pool, &org_id, net).await {
+                return r;
+            }
+            if let Err(r) =
+                require_network_access(&state, &id, &org_id, &net.to_string(), true, false).await
+            {
+                return r;
+            }
+            net
+        }
+        None => {
+            if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+                return r;
+            }
+            match extended::resolve_org_network(&state.pool, &org_id, None).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let code = if msg.contains("not found") {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    return json_error(code, msg);
+                }
+            }
         }
     };
     let db_action = if req.action == "deny" {
@@ -5632,9 +5669,17 @@ async fn kill_ssh_session(
         Err(e) => return db_err("kill_ssh_session_lookup", e),
     };
     let target_ep = match existing {
-        Some((_org_id, dst_ep)) => {
+        Some((org_id, dst_ep)) => {
             if let Err(r) = require_endpoint_access(&state, &id, &dst_ep, true).await {
-                return r;
+                if r.status() == StatusCode::NOT_FOUND {
+                    if let Err(org_err) =
+                        require_org_access(&state, &id, &org_id, true, false).await
+                    {
+                        return org_err;
+                    }
+                } else {
+                    return r;
+                }
             }
             Some(dst_ep)
         }
