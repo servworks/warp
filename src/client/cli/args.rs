@@ -37,6 +37,7 @@ pub enum NodeCommand {
     /// Stream local daemon events
     Events(crate::client::cli::cmds::EventsArgs),
     /// Check for or apply daemon updates
+    #[command(disable_version_flag = true)]
     Update(crate::client::cli::cmds::UpdateArgs),
 }
 

@@ -11,7 +11,7 @@ use oath::cli::{
 };
 use serde_json::{Value, json};
 
-use crate::client::cli::server_config::WARP_APP;
+use crate::client::cli::server_config::{WARP_APP, encode_uri_component};
 use crate::server::admin::{parse_resource_grant, parse_ttl_secs};
 use crate::server::control::jwt::{ReadWriteAdmin, WarpAccess};
 use crate::server::control::user_auth::SSH_LOGIN_NAMESPACE;
@@ -160,7 +160,7 @@ async fn run_ssh_key(global: &GlobalArgs, cmd: SshKeyCommand) -> Result<()> {
     match cmd {
         SshKeyCommand::Ls { subject } => {
             let path = match subject {
-                Some(s) => format!("/api/v1/auth/ssh-keys?subject={s}"),
+                Some(s) => format!("/api/v1/auth/ssh-keys?subject={}", encode_uri_component(&s)),
                 None => "/api/v1/auth/ssh-keys".into(),
             };
             let val = api.get_json(&path).await?;
@@ -243,7 +243,7 @@ async fn run_token(global: &GlobalArgs, cmd: TokenCommand) -> Result<()> {
     match cmd {
         TokenCommand::Ls { subject } => {
             let path = match subject {
-                Some(s) => format!("/api/v1/tokens?subject={s}"),
+                Some(s) => format!("/api/v1/tokens?subject={}", encode_uri_component(&s)),
                 None => "/api/v1/tokens".into(),
             };
             let val = api.get_json(&path).await?;
@@ -269,7 +269,9 @@ async fn run_token(global: &GlobalArgs, cmd: TokenCommand) -> Result<()> {
             })
         }
         TokenCommand::Show { jti } => {
-            let val = api.get_json(&format!("/api/v1/tokens/{jti}")).await?;
+            let val = api
+                .get_json(&format!("/api/v1/tokens/{}", encode_uri_component(&jti)))
+                .await?;
             emit_output(global, &val, |fmt| {
                 let status = if val["revoked"].as_i64().unwrap_or(0) != 0 {
                     "revoked"
@@ -334,7 +336,10 @@ async fn run_token(global: &GlobalArgs, cmd: TokenCommand) -> Result<()> {
         }
         TokenCommand::Rotate { jti } => {
             let val = api
-                .post_json(&format!("/api/v1/tokens/{jti}/rotate"), &json!({}))
+                .post_json(
+                    &format!("/api/v1/tokens/{}/rotate", encode_uri_component(&jti)),
+                    &json!({}),
+                )
                 .await?;
             emit_output(global, &val, |fmt| {
                 print_kv(
@@ -349,7 +354,8 @@ async fn run_token(global: &GlobalArgs, cmd: TokenCommand) -> Result<()> {
             })
         }
         TokenCommand::Revoke { jti } => {
-            api.delete(&format!("/api/v1/tokens/{jti}")).await?;
+            api.delete(&format!("/api/v1/tokens/{}", encode_uri_component(&jti)))
+                .await?;
             let out = json!({ "jti": jti, "revoked": true });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Revoked", jti)], fmt);

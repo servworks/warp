@@ -28,6 +28,19 @@ pub struct ClientContext {
     pub server: Option<String>,
 }
 
+pub(crate) fn encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
@@ -232,7 +245,6 @@ pub fn save_server_login_with_issuer(
         store.set_profile_token(WARP_APP.name, name, None, tok, Some(url.as_str()))?;
         if let Some(iss) = issuer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = store.set_issuer_session(iss, tok);
-            let _ = oath::client::OathSessionStore::save_default_jwt(iss, tok);
         }
     }
     Ok(cfg_path)

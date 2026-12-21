@@ -4,7 +4,7 @@ use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::client::cli::server_config::WARP_APP;
+use crate::client::cli::server_config::{WARP_APP, encode_uri_component};
 
 #[derive(Subcommand, Debug)]
 pub enum OrgCommand {
@@ -204,7 +204,7 @@ pub enum OrgApiKeyCommand {
 
 fn with_org_query(base: &str, org: Option<&str>) -> String {
     match org {
-        Some(o) => format!("{base}?org={o}"),
+        Some(o) => format!("{base}?org={}", encode_uri_component(o)),
         None => base.to_owned(),
     }
 }
@@ -256,7 +256,7 @@ pub async fn run_org(global: &GlobalArgs, cmd: OrgCommand) -> Result<()> {
             let val = api
                 .request_json::<Value>(
                     reqwest::Method::DELETE,
-                    &format!("/api/v1/admin/orgs/{org}"),
+                    &format!("/api/v1/admin/orgs/{}", encode_uri_component(&org)),
                     None,
                 )
                 .await?;
@@ -448,7 +448,10 @@ pub async fn run_org(global: &GlobalArgs, cmd: OrgCommand) -> Result<()> {
             OrgUserCommand::SetRole { user_id, role } => {
                 let val = api
                     .patch_json(
-                        &format!("/api/v1/admin/users/{user_id}/role"),
+                        &format!(
+                            "/api/v1/admin/users/{}/role",
+                            encode_uri_component(&user_id)
+                        ),
                         &json!({ "role": role }),
                     )
                     .await?;
@@ -460,7 +463,7 @@ pub async fn run_org(global: &GlobalArgs, cmd: OrgCommand) -> Result<()> {
                 let val = api
                     .request_json::<Value>(
                         reqwest::Method::DELETE,
-                        &format!("/api/v1/admin/users/{user_id}"),
+                        &format!("/api/v1/admin/users/{}", encode_uri_component(&user_id)),
                         None,
                     )
                     .await?;
@@ -593,7 +596,7 @@ pub async fn run_org(global: &GlobalArgs, cmd: OrgCommand) -> Result<()> {
                 let val = api
                     .request_json::<Value>(
                         reqwest::Method::DELETE,
-                        &format!("/api/v1/admin/roles/{id}"),
+                        &format!("/api/v1/admin/roles/{}", encode_uri_component(&id)),
                         None,
                     )
                     .await?;

@@ -16,7 +16,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "warp";
-    version = "0.9.5";
+    version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
     strictDeps = true;
     installCargoArtifactsMode = "use-zstd";
   } // extra;

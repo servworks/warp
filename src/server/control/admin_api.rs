@@ -20,14 +20,14 @@ use crate::server::admin::{
         TagDefinitionSummary, TunnelRuleSummary, UserSummary,
     },
 };
-use crate::server::control::db::{now_rfc3339, offset_rfc3339};
+use crate::server::control::db::{begin_write, now_rfc3339, offset_rfc3339};
 use crate::server::control::http::json_error;
 use crate::server::control::jwt::{ServworksClaims, TokenAlg, WarpAccess, unix_now};
 use crate::server::control::state::SharedState;
 use crate::server::control::token_hash::hash_token;
 use crate::server::control::user_auth::{
-    DEFAULT_MINTED_TOKEN_TTL_SECS, PeerIp, PeerTransport, UserIdentity,
-    require_user_with_transport, require_warp_access, resolve_device_scope,
+    DEFAULT_MINTED_TOKEN_TTL_SECS, PeerIp, PeerTransport, SERVICE_NAME, UserIdentity,
+    is_jti_revoked_chain, require_user_with_transport, require_warp_access, resolve_device_scope,
     resolve_network_candidates, resolve_org_candidates, upsert_revocation_tombstone,
 };
 use crate::server::policy_engine::{self, Format as PolicyFormat, PolicyDocument};
@@ -367,6 +367,125 @@ async fn filter_by_org_access<T>(
         }
     }
     out
+}
+
+async fn filter_by_org_or_network_access<T>(
+    state: &SharedState,
+    id: &UserIdentity,
+    items: Vec<T>,
+    scope_of: impl Fn(&T) -> (Option<String>, Option<Uuid>),
+) -> Vec<T> {
+    if id.admin {
+        return items;
+    }
+    let mut org_cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut net_cache: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let (org_opt, net_opt) = scope_of(&item);
+        let org_cands: &[String] = match org_opt.as_deref() {
+            Some(oid) => {
+                if !org_cache.contains_key(oid) {
+                    let c = resolve_org_candidates(&state.pool, oid).await;
+                    org_cache.insert(oid.to_string(), c);
+                }
+                org_cache.get(oid).map(Vec::as_slice).unwrap_or(&[])
+            }
+            None => &[],
+        };
+        let net_cands: &[String] = match net_opt {
+            Some(nid) => {
+                if let std::collections::hash_map::Entry::Vacant(e) = net_cache.entry(nid) {
+                    let c = resolve_network_candidates(&state.pool, &nid.to_string()).await;
+                    e.insert(c);
+                }
+                net_cache.get(&nid).map(Vec::as_slice).unwrap_or(&[])
+            }
+            None => &[],
+        };
+        let org_refs: Vec<&str> = org_cands.iter().map(String::as_str).collect();
+        let net_refs: Vec<&str> = net_cands.iter().map(String::as_str).collect();
+        if id.allows_warp_access(&org_refs, &net_refs, false, false) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+#[allow(clippy::result_large_err)]
+async fn verify_org_network(
+    pool: &sqlx::SqlitePool,
+    org_id: &str,
+    network_id: Uuid,
+) -> Result<(), Response> {
+    extended::resolve_org_network(pool, org_id, Some(network_id))
+        .await
+        .map(|_| ())
+        .map_err(|e| json_error(StatusCode::NOT_FOUND, e.to_string()))
+}
+
+#[allow(clippy::result_large_err)]
+async fn verify_endpoint_in_org(
+    pool: &sqlx::SqlitePool,
+    org_id: &str,
+    endpoint_id: &str,
+) -> Result<(), Response> {
+    let ep_org: Option<String> =
+        sqlx::query_scalar("SELECT organization_id FROM devices WHERE endpoint_id = $1")
+            .bind(endpoint_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| db_err("verify_endpoint_in_org", e))?;
+    if ep_org.as_deref() != Some(org_id) {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            format!("endpoint not found in organization: {endpoint_id}"),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+async fn verify_endpoint_in_network(
+    pool: &sqlx::SqlitePool,
+    org_id: &str,
+    network_id: Uuid,
+    endpoint_id: &str,
+) -> Result<(), Response> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT d.organization_id \
+         FROM devices d \
+         JOIN network_memberships nm ON nm.endpoint_id = d.endpoint_id \
+         WHERE d.endpoint_id = $1 AND nm.network_id = $2 LIMIT 1",
+    )
+    .bind(endpoint_id)
+    .bind(network_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| db_err("verify_endpoint_in_network", e))?;
+    if row.as_ref().map(|(o,)| o.as_str()) != Some(org_id) {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            format!("endpoint not found in network: {endpoint_id}"),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+async fn verify_edge_in_org(
+    pool: &sqlx::SqlitePool,
+    org_id: &str,
+    edge_id: Uuid,
+) -> Result<String, Response> {
+    let domain: Option<String> =
+        sqlx::query_scalar("SELECT domain FROM edges WHERE id = $1 AND organization_id = $2")
+            .bind(edge_id.to_string())
+            .bind(org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| db_err("verify_edge_in_org", e))?;
+    domain.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "edge not found in organization"))
 }
 
 #[derive(Deserialize)]
@@ -907,6 +1026,18 @@ async fn create_token(
     if req.admin && !caller.admin {
         return json_error(StatusCode::FORBIDDEN, "cannot escalate token to admin");
     }
+    let allowed_aud = state
+        .user_auth
+        .verifier
+        .audience
+        .as_deref()
+        .unwrap_or(SERVICE_NAME);
+    if !caller.admin && req.audiences.iter().any(|a| a != allowed_aud) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "admin privileges required to mint cross-service audiences",
+        );
+    }
     let perms = match req.permissions {
         Some(requested) => {
             if !caller.admin && !caller.permissions.is_subset_of(false, &requested) {
@@ -949,13 +1080,18 @@ async fn create_token(
         ttl_secs = ttl_secs.min(rem);
     }
 
+    let perms_json = match serde_json::to_string(&perms) {
+        Ok(s) => s,
+        Err(e) => return db_err("create_token_perms", e),
+    };
+    let effective_admin = caller.admin && req.admin;
     let warp_opt = if perms.orgs.is_empty() && perms.networks.is_empty() {
         None
     } else {
         Some(perms)
     };
     let servworks = ServworksClaims {
-        admin: caller.admin && req.admin,
+        admin: effective_admin,
         warp: warp_opt,
         ..Default::default()
     };
@@ -975,14 +1111,18 @@ async fn create_token(
         }
     };
     if let Err(e) = sqlx::query(
-        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
-         VALUES ($1, $2, $3, $4, 0, $5)",
+        "INSERT INTO auth_tokens \
+         (jti, name, subject, expires_at, revoked, created_at, parent_jti, admin, permissions_json) \
+         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)",
     )
     .bind(&claims.jti)
     .bind(&req.name)
     .bind(&claims.sub)
     .bind(claims.exp as i64)
     .bind(claims.iat as i64)
+    .bind(caller.jti.as_deref())
+    .bind(i64::from(effective_admin))
+    .bind(&perms_json)
     .execute(&state.pool)
     .await
     {
@@ -1002,6 +1142,18 @@ async fn create_token(
         .into_response()
 }
 
+#[derive(sqlx::FromRow)]
+struct AuthTokenFullRow {
+    name: String,
+    subject: String,
+    expires_at: i64,
+    revoked: i64,
+    created_at: i64,
+    parent_jti: Option<String>,
+    admin: i64,
+    permissions_json: Option<String>,
+}
+
 async fn rotate_token(
     State(state): State<SharedState>,
     PeerIp(peer_ip): PeerIp,
@@ -1013,8 +1165,9 @@ async fn rotate_token(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let existing: Option<AuthTokenRow> = match sqlx::query_as(
-        "SELECT jti, name, subject, expires_at, revoked, created_at FROM auth_tokens WHERE jti = $1",
+    let existing: Option<AuthTokenFullRow> = match sqlx::query_as(
+        "SELECT name, subject, expires_at, revoked, created_at, parent_jti, admin, permissions_json \
+         FROM auth_tokens WHERE jti = $1",
     )
     .bind(&jti)
     .fetch_optional(&state.pool)
@@ -1032,40 +1185,137 @@ async fn rotate_token(
             "cannot rotate another subject's token",
         );
     }
-    let ttl_secs = if existing.expires_at > existing.created_at {
+    let now = unix_now();
+    if existing.revoked != 0 {
+        return json_error(StatusCode::CONFLICT, "token is already revoked");
+    }
+    if existing.expires_at <= now as i64 {
+        return json_error(StatusCode::CONFLICT, "token is expired");
+    }
+    match is_jti_revoked_chain(&state.pool, &jti).await {
+        Ok(true) => return json_error(StatusCode::CONFLICT, "token parent session is revoked"),
+        Ok(false) => {}
+        Err((c, m)) => return json_error(c, m),
+    }
+
+    let target_admin = existing.admin != 0;
+    let target_perms: WarpAccess = match existing.permissions_json.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw) {
+            Ok(p) => p,
+            Err(e) => return db_err("rotate_token_perms_parse", e),
+        },
+        _ => WarpAccess::default(),
+    };
+    if !caller.admin {
+        if target_admin {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "admin privileges required to rotate an admin token",
+            );
+        }
+        if !caller.permissions.is_subset_of(false, &target_perms) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "caller permissions do not cover target token permissions",
+            );
+        }
+    }
+
+    let mut ttl_secs = if existing.expires_at > existing.created_at {
         (existing.expires_at - existing.created_at) as u64
     } else {
         DEFAULT_MINTED_TOKEN_TTL_SECS
     };
-    let minted = match crate::server::control::user_auth::mint_user_token(
-        &state,
-        &existing.name,
-        &existing.subject,
-        caller.admin && existing.subject == caller.sub,
-        caller.permissions.clone(),
-        ttl_secs,
+    if !caller.admin
+        && let Some(caller_exp) = caller.token_exp
+    {
+        let rem = caller_exp.saturating_sub(now);
+        if rem == 0 {
+            return json_error(StatusCode::UNAUTHORIZED, "caller token expired");
+        }
+        ttl_secs = ttl_secs.min(rem);
+    }
+
+    let alg = match state.user_auth.verifier.default_signing_alg() {
+        Ok(a) => a,
+        Err(_) => {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server has no PQ token signing key configured",
+            );
+        }
+    };
+    let perms_json = match serde_json::to_string(&target_perms) {
+        Ok(s) => s,
+        Err(e) => return db_err("rotate_token_perms_ser", e),
+    };
+    let warp_opt = if target_perms.orgs.is_empty() && target_perms.networks.is_empty() {
+        None
+    } else {
+        Some(target_perms)
+    };
+    let servworks = ServworksClaims {
+        admin: target_admin,
+        warp: warp_opt,
+        ..Default::default()
+    };
+    let (token, claims, sign_alg) = match state.user_auth.verifier.issue(
+        existing.subject.clone(),
+        Duration::from_secs(ttl_secs),
+        Vec::new(),
+        servworks,
+        Some(alg),
+    ) {
+        Ok(v) => v,
+        Err(e) => return db_err("rotate_token_sign", e),
+    };
+
+    let mut tx = match begin_write(&state.pool).await {
+        Ok(t) => t,
+        Err(e) => return db_err("rotate_token_tx", e),
+    };
+    let revoked =
+        match sqlx::query("UPDATE auth_tokens SET revoked = 1 WHERE jti = $1 AND revoked = 0")
+            .bind(&jti)
+            .execute(&mut *tx)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return db_err("rotate_token_revoke", e),
+        };
+    if revoked.rows_affected() != 1 {
+        return json_error(StatusCode::CONFLICT, "token already rotated or revoked");
+    }
+    if let Err(e) = sqlx::query(
+        "INSERT INTO auth_tokens \
+         (jti, name, subject, expires_at, revoked, created_at, parent_jti, admin, permissions_json) \
+         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)",
     )
+    .bind(&claims.jti)
+    .bind(&existing.name)
+    .bind(&claims.sub)
+    .bind(claims.exp as i64)
+    .bind(claims.iat as i64)
+    .bind(existing.parent_jti.as_deref())
+    .bind(i64::from(target_admin))
+    .bind(&perms_json)
+    .execute(&mut *tx)
     .await
     {
-        Ok(m) => m,
-        Err((c, m)) => return json_error(c, m),
-    };
-    let _ = upsert_revocation_tombstone(
-        &state.pool,
-        &jti,
-        Some(&existing.subject),
-        Some(existing.expires_at),
-    )
-    .await;
+        return db_err("rotate_token_insert", e);
+    }
+    if let Err(e) = tx.commit().await {
+        return db_err("rotate_token_commit", e);
+    }
     (
         StatusCode::OK,
         Json(json!({
             "rotated_from": jti,
-            "token": minted.token,
-            "jti": minted.jti,
-            "sub": minted.sub,
-            "alg": minted.alg,
-            "expires_at": minted.expires_at,
+            "token": token,
+            "jti": claims.jti,
+            "sub": claims.sub,
+            "alg": sign_alg.as_str(),
+            "expires_at": claims.exp,
         })),
     )
         .into_response()
@@ -1508,6 +1758,11 @@ async fn create_domain(
     if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
         return r;
     }
+    if let Some(edge_id) = req.edge
+        && let Err(r) = verify_edge_in_org(&state.pool, &org_id, edge_id).await
+    {
+        return r;
+    }
     let did = Uuid::now_v7().to_string();
     let row: Result<DomainRow, _> = sqlx::query_as(
         "INSERT INTO organization_domains (id, organization_id, domain, edge_id, tls_mode, verified) \
@@ -1609,7 +1864,7 @@ async fn invite_user(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if let Some(ref org_ref) = req.org {
+    let resolved_org = if let Some(ref org_ref) = req.org {
         let org_id = match admin::resolve_org_id(&state.pool, org_ref).await {
             Ok(o) => o,
             Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
@@ -1617,9 +1872,25 @@ async fn invite_user(
         if let Err(r) = require_org_access(&state, &id, &org_id, true, true).await {
             return r;
         }
-    } else if let Err(r) = require_global_admin(&id) {
-        return r;
+        Some(org_id)
+    } else {
+        if let Err(r) = require_global_admin(&id) {
+            return r;
+        }
+        None
+    };
+    if !matches!(req.role.as_str(), "member" | "admin" | "owner") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "role must be member, admin, or owner",
+        );
     }
+    let user_role = if id.admin {
+        req.role.as_str()
+    } else {
+        "member"
+    };
+    let member_role = req.role.as_str();
     let uid = format!("usr_{}", Uuid::now_v7().simple());
     let created_at: String = match sqlx::query_scalar(
         r#"INSERT INTO "user" (id, name, email, email_verified, role)
@@ -1628,25 +1899,23 @@ async fn invite_user(
     .bind(&uid)
     .bind(&req.name)
     .bind(&req.email)
-    .bind(&req.role)
+    .bind(user_role)
     .fetch_one(&state.pool)
     .await
     {
         Ok(c) => c,
         Err(e) => return db_err("invite_user", e),
     };
-    if let Some(ref org_ref) = req.org
-        && let Ok(org_id) = admin::resolve_org_id(&state.pool, org_ref).await
-    {
+    if let Some(ref org_id) = resolved_org {
         let member_id = format!("mem_{}", Uuid::now_v7().simple());
         let _ = sqlx::query(
             "INSERT INTO member (id, organization_id, user_id, role) \
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
         )
         .bind(&member_id)
-        .bind(&org_id)
+        .bind(org_id)
         .bind(&uid)
-        .bind(&req.role)
+        .bind(member_role)
         .execute(&state.pool)
         .await;
     }
@@ -1656,7 +1925,7 @@ async fn invite_user(
             id: uid,
             name: req.name,
             email: req.email,
-            role: req.role,
+            role: user_role.to_string(),
             status: "invited".into(),
             last_active_at: None,
             created_at,
@@ -1761,7 +2030,12 @@ async fn list_groups(
             .into_iter()
             .filter(|g| &g.organization_id == oid)
             .collect(),
-        None => filter_by_org_access(&state, &id, rows, |g| Some(g.organization_id.as_str())).await,
+        None => {
+            filter_by_org_or_network_access(&state, &id, rows, |g| {
+                (Some(g.organization_id.clone()), Some(g.network_id))
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "groups": rows }))).into_response()
 }
@@ -1798,8 +2072,21 @@ async fn create_group(
     }
     let net_id = match extended::resolve_org_network(&state.pool, &org_id, req.network).await {
         Ok(n) => n,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return json_error(code, msg);
+        }
     };
+    for ep in &req.endpoints {
+        if let Err(r) = verify_endpoint_in_org(&state.pool, &org_id, ep).await {
+            return r;
+        }
+    }
     let gid = Uuid::now_v7();
     let gid_str = gid.to_string();
     let mut tx = match state.pool.begin().await {
@@ -1837,6 +2124,7 @@ async fn create_group(
         Json(NodeGroupSummary {
             id: gid,
             organization_id: org_id,
+            network_id: net_id,
             name: req.name,
             description: req.description,
             endpoint_ids: req.endpoints,
@@ -2167,8 +2455,10 @@ async fn list_devices(
     if let Err(e) = extended::enrich_devices(&state.pool, &mut rows).await {
         return db_err("enrich_devices", e);
     }
-    let filtered =
-        filter_by_org_access(&state, &id, rows, |d| Some(d.organization_id.as_str())).await;
+    let filtered = filter_by_org_or_network_access(&state, &id, rows, |d| {
+        (Some(d.organization_id.clone()), d.network_id)
+    })
+    .await;
     (StatusCode::OK, Json(json!({ "devices": filtered }))).into_response()
 }
 
@@ -2921,8 +3211,10 @@ async fn list_enroll_tokens(
         Ok(r) => r,
         Err(e) => return db_err("list_enroll_tokens", e),
     };
-    let filtered =
-        filter_by_org_access(&state, &id, rows, |t| Some(t.organization_id.as_str())).await;
+    let filtered = filter_by_org_or_network_access(&state, &id, rows, |t| {
+        (Some(t.organization_id.clone()), Some(t.network_id))
+    })
+    .await;
     (
         StatusCode::OK,
         Json(json!({ "enrollment_tokens": filtered })),
@@ -3079,7 +3371,12 @@ async fn list_posture_rules(
             .into_iter()
             .filter(|p| &p.organization_id == oid)
             .collect(),
-        None => filter_by_org_access(&state, &id, rows, |p| Some(p.organization_id.as_str())).await,
+        None => {
+            filter_by_org_or_network_access(&state, &id, rows, |p| {
+                (Some(p.organization_id.clone()), p.network_id)
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "posture_rules": rows }))).into_response()
 }
@@ -3117,6 +3414,11 @@ async fn create_posture_rule(
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+        return r;
+    }
+    if let Some(net) = req.network
+        && let Err(r) = verify_org_network(&state.pool, &org_id, net).await
+    {
         return r;
     }
     let assertions = serde_json::to_string(&json!({
@@ -3788,8 +4090,10 @@ async fn list_tunnels(
         Ok(r) => r,
         Err(e) => return db_err("list_tunnels", e),
     };
-    let filtered =
-        filter_by_org_access(&state, &id, rows, |t| Some(t.organization_id.as_str())).await;
+    let filtered = filter_by_org_or_network_access(&state, &id, rows, |t| {
+        (Some(t.organization_id.clone()), Some(t.network_id))
+    })
+    .await;
     (StatusCode::OK, Json(json!({ "tunnels": filtered }))).into_response()
 }
 
@@ -3835,13 +4139,10 @@ async fn create_tunnel(
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     let edge_domain = if let Some(edge_id) = req.edge {
-        sqlx::query_scalar::<_, String>("SELECT domain FROM edges WHERE id = $1")
-            .bind(edge_id.to_string())
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(req.domain)
+        match verify_edge_in_org(&state.pool, &org_id, edge_id).await {
+            Ok(d) => d,
+            Err(r) => return r,
+        }
     } else {
         req.domain
     };
@@ -4014,7 +4315,23 @@ async fn list_tunnel_rules(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if !id.has_any_read_access() {
+    if let Some(tid) = q.tunnel {
+        let existing: Option<(String, String)> =
+            match sqlx::query_as("SELECT organization_id, network_id FROM tunnels WHERE id = $1")
+                .bind(tid.to_string())
+                .fetch_optional(&state.pool)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return db_err("list_tunnel_rules_lookup", e),
+            };
+        let Some((org_id, net_id)) = existing else {
+            return json_error(StatusCode::NOT_FOUND, "tunnel not found");
+        };
+        if let Err(r) = require_network_access(&state, &id, &org_id, &net_id, false, false).await {
+            return r;
+        }
+    } else if !id.has_any_read_access() {
         return json_error(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
     }
     let rows = match extended::list_tunnel_rules(&state.pool).await {
@@ -4023,7 +4340,30 @@ async fn list_tunnel_rules(
     };
     let rows: Vec<_> = match q.tunnel {
         Some(tid) => rows.into_iter().filter(|r| r.tunnel_id == tid).collect(),
-        None => rows,
+        None if id.admin => rows,
+        None => {
+            let owners: Vec<(String, String, String)> =
+                match sqlx::query_as("SELECT id, organization_id, network_id FROM tunnels")
+                    .fetch_all(&state.pool)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return db_err("list_tunnel_rules_owners", e),
+                };
+            let mut owner_map: HashMap<Uuid, (String, Uuid)> = HashMap::new();
+            for (tid_raw, oid, nid_raw) in owners {
+                if let (Ok(tid), Ok(nid)) = (Uuid::parse_str(&tid_raw), Uuid::parse_str(&nid_raw)) {
+                    owner_map.insert(tid, (oid, nid));
+                }
+            }
+            filter_by_org_or_network_access(&state, &id, rows, |r| {
+                owner_map
+                    .get(&r.tunnel_id)
+                    .map(|(o, n)| (Some(o.clone()), Some(*n)))
+                    .unwrap_or((None, None))
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "rules": rows }))).into_response()
 }
@@ -4164,7 +4504,25 @@ async fn list_subnet_routes(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if !id.has_any_read_access() {
+    if let Some(nid) = q.network {
+        let org: Option<(String,)> =
+            match sqlx::query_as("SELECT organization_id FROM networks WHERE id = $1")
+                .bind(nid.to_string())
+                .fetch_optional(&state.pool)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return db_err("list_subnet_routes_net", e),
+            };
+        let Some((org_id,)) = org else {
+            return json_error(StatusCode::NOT_FOUND, "network not found");
+        };
+        if let Err(r) =
+            require_network_access(&state, &id, &org_id, &nid.to_string(), false, false).await
+        {
+            return r;
+        }
+    } else if !id.has_any_read_access() {
         return json_error(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
     }
     let rows = match extended::list_subnet_routes(&state.pool).await {
@@ -4173,7 +4531,27 @@ async fn list_subnet_routes(
     };
     let rows: Vec<_> = match q.network {
         Some(nid) => rows.into_iter().filter(|r| r.network_id == nid).collect(),
-        None => rows,
+        None if id.admin => rows,
+        None => {
+            let owners: Vec<(String, String)> =
+                match sqlx::query_as("SELECT id, organization_id FROM networks")
+                    .fetch_all(&state.pool)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return db_err("list_subnet_routes_owners", e),
+                };
+            let mut owner_map: HashMap<Uuid, String> = HashMap::new();
+            for (nid_raw, oid) in owners {
+                if let Ok(nid) = Uuid::parse_str(&nid_raw) {
+                    owner_map.insert(nid, oid);
+                }
+            }
+            filter_by_org_or_network_access(&state, &id, rows, |r| {
+                (owner_map.get(&r.network_id).cloned(), Some(r.network_id))
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "subnet_routes": rows }))).into_response()
 }
@@ -4210,6 +4588,11 @@ async fn add_subnet_route(
         };
     if let Err(r) =
         require_network_access(&state, &id, &org_id, &req.network.to_string(), true, false).await
+    {
+        return r;
+    }
+    if let Err(r) =
+        verify_endpoint_in_network(&state.pool, &org_id, req.network, &req.endpoint).await
     {
         return r;
     }
@@ -4281,7 +4664,25 @@ async fn list_hostname_routes(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if !id.has_any_read_access() {
+    if let Some(nid) = q.network {
+        let org: Option<(String,)> =
+            match sqlx::query_as("SELECT organization_id FROM networks WHERE id = $1")
+                .bind(nid.to_string())
+                .fetch_optional(&state.pool)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return db_err("list_hostname_routes_net", e),
+            };
+        let Some((org_id,)) = org else {
+            return json_error(StatusCode::NOT_FOUND, "network not found");
+        };
+        if let Err(r) =
+            require_network_access(&state, &id, &org_id, &nid.to_string(), false, false).await
+        {
+            return r;
+        }
+    } else if !id.has_any_read_access() {
         return json_error(StatusCode::FORBIDDEN, "insufficient WarpAccess permissions");
     }
     let rows = match extended::list_hostname_routes(&state.pool).await {
@@ -4290,7 +4691,27 @@ async fn list_hostname_routes(
     };
     let rows: Vec<_> = match q.network {
         Some(nid) => rows.into_iter().filter(|r| r.network_id == nid).collect(),
-        None => rows,
+        None if id.admin => rows,
+        None => {
+            let owners: Vec<(String, String)> =
+                match sqlx::query_as("SELECT id, organization_id FROM networks")
+                    .fetch_all(&state.pool)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return db_err("list_hostname_routes_owners", e),
+                };
+            let mut owner_map: HashMap<Uuid, String> = HashMap::new();
+            for (nid_raw, oid) in owners {
+                if let Ok(nid) = Uuid::parse_str(&nid_raw) {
+                    owner_map.insert(nid, oid);
+                }
+            }
+            filter_by_org_or_network_access(&state, &id, rows, |r| {
+                (owner_map.get(&r.network_id).cloned(), Some(r.network_id))
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "hostname_routes": rows }))).into_response()
 }
@@ -4326,6 +4747,11 @@ async fn add_hostname_route(
         };
     if let Err(r) =
         require_network_access(&state, &id, &org_id, &req.network.to_string(), true, false).await
+    {
+        return r;
+    }
+    if let Err(r) =
+        verify_endpoint_in_network(&state.pool, &org_id, req.network, &req.endpoint).await
     {
         return r;
     }
@@ -4412,7 +4838,12 @@ async fn list_serves(
             .into_iter()
             .filter(|s| &s.organization_id == oid)
             .collect(),
-        None => filter_by_org_access(&state, &id, rows, |s| Some(s.organization_id.as_str())).await,
+        None => {
+            filter_by_org_or_network_access(&state, &id, rows, |s| {
+                (Some(s.organization_id.clone()), Some(s.network_id))
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "serves": rows }))).into_response()
 }
@@ -4652,7 +5083,12 @@ async fn list_policies(
             .into_iter()
             .filter(|p| &p.organization_id == oid)
             .collect(),
-        None => filter_by_org_access(&state, &id, rows, |p| Some(p.organization_id.as_str())).await,
+        None => {
+            filter_by_org_or_network_access(&state, &id, rows, |p| {
+                (Some(p.organization_id.clone()), p.network_id)
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "policies": rows }))).into_response()
 }
@@ -4700,6 +5136,11 @@ async fn create_policy(
         Err(e) => return json_error(StatusCode::NOT_FOUND, e.to_string()),
     };
     if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+        return r;
+    }
+    if let Some(net) = req.network
+        && let Err(r) = verify_org_network(&state.pool, &org_id, net).await
+    {
         return r;
     }
     let scope = if req.network.is_some() {
@@ -4853,6 +5294,9 @@ async fn compare_policies_inner(
     id: &UserIdentity,
     req: PolicyCompareReq,
 ) -> Result<Value, Response> {
+    if req.org.is_none() {
+        require_global_admin(id)?;
+    }
     let org_id = resolve_optional_org_for_read(state, id, req.org.as_deref()).await?;
     let fmt = detect_policy_format(req.filename.as_deref());
     let desired = policy_engine::parse_document(fmt, &req.content)
@@ -4984,7 +5428,12 @@ async fn list_ssh_policies(
             .into_iter()
             .filter(|p| &p.organization_id == oid)
             .collect(),
-        None => filter_by_org_access(&state, &id, rows, |p| Some(p.organization_id.as_str())).await,
+        None => {
+            filter_by_org_or_network_access(&state, &id, rows, |p| {
+                (Some(p.organization_id.clone()), p.network_id)
+            })
+            .await
+        }
     };
     (StatusCode::OK, Json(json!({ "ssh_policies": rows }))).into_response()
 }
@@ -5025,7 +5474,15 @@ async fn create_ssh_policy(
     }
     let net_id = match extended::resolve_org_network(&state.pool, &org_id, req.network).await {
         Ok(n) => n,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return json_error(code, msg);
+        }
     };
     let db_action = if req.action == "deny" {
         "deny"
@@ -5158,6 +5615,12 @@ async fn kill_ssh_session(
         Ok(u) => u,
         Err(r) => return r,
     };
+    let body_ep = body.and_then(|Json(b)| b.endpoint_id);
+    if let Some(ref req_ep) = body_ep
+        && let Err(r) = require_endpoint_access(&state, &id, req_ep, true).await
+    {
+        return r;
+    }
     let existing: Option<(String, String)> = match sqlx::query_as(
         "SELECT organization_id, dst_endpoint_id FROM ssh_sessions WHERE id = $1",
     )
@@ -5168,23 +5631,18 @@ async fn kill_ssh_session(
         Ok(r) => r,
         Err(e) => return db_err("kill_ssh_session_lookup", e),
     };
-    let dst_ep = match existing {
-        Some((org_id, ep)) => {
-            if let Err(r) = require_org_access(&state, &id, &org_id, true, false).await {
+    let target_ep = match existing {
+        Some((_org_id, dst_ep)) => {
+            if let Err(r) = require_endpoint_access(&state, &id, &dst_ep, true).await {
                 return r;
             }
-            Some(ep)
+            Some(dst_ep)
         }
         None => {
-            let ep = body.as_ref().and_then(|Json(b)| b.endpoint_id.clone());
-            if let Some(ref e) = ep {
-                if let Err(r) = require_endpoint_access(&state, &id, e, true).await {
-                    return r;
-                }
-            } else {
+            if body_ep.is_none() {
                 return json_error(StatusCode::NOT_FOUND, "ssh session not found");
             }
-            ep
+            body_ep
         }
     };
     let now = now_rfc3339();
@@ -5193,7 +5651,6 @@ async fn kill_ssh_session(
         .bind(&now)
         .execute(&state.pool)
         .await;
-    let target_ep = body.and_then(|Json(b)| b.endpoint_id).or(dst_ep);
     let mut delivered = false;
     if let Some(ep) = target_ep {
         delivered = state

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::client::cli::cmds_policy::{
     self, PolicyApplyArgs, PolicyExportArgs, PolicyPathArgs, PolicyRollbackArgs, PolicySimulateArgs,
 };
-use crate::client::cli::server_config::WARP_APP;
+use crate::client::cli::server_config::{WARP_APP, encode_uri_component};
 
 #[derive(Subcommand, Debug)]
 pub enum InfraCommand {
@@ -472,7 +472,7 @@ pub enum InfraAuditCommand {
 
 fn opt_org(base: &str, org: Option<&str>) -> String {
     match org {
-        Some(o) => format!("{base}?org={o}"),
+        Some(o) => format!("{base}?org={}", encode_uri_component(o)),
         None => base.to_owned(),
     }
 }

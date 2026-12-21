@@ -155,17 +155,10 @@ pub struct RegisterArgs {
 
 impl EdgeArgs {
     pub fn apply_global_token(&mut self, token: Option<String>) {
+        let Some(tok) = token else { return };
         match &mut self.command {
-            EdgeCommand::Run(a) => {
-                if a.token.is_none() {
-                    a.token = token;
-                }
-            }
-            EdgeCommand::Register(a) => {
-                if a.token.is_none() {
-                    a.token = token;
-                }
-            }
+            EdgeCommand::Run(a) => a.token = Some(tok),
+            EdgeCommand::Register(a) => a.token = Some(tok),
         }
     }
 }

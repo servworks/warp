@@ -94,11 +94,11 @@ impl RelayArgs {
     pub fn apply_globals(&mut self, config: Option<PathBuf>, token: Option<String>) {
         match &mut self.command {
             RelayCommand::Run(a) => {
-                if a.config.is_none() {
-                    a.config = config;
+                if let Some(c) = config {
+                    a.config = Some(c);
                 }
-                if a.token.is_none() {
-                    a.token = token;
+                if let Some(t) = token {
+                    a.token = Some(t);
                 }
             }
         }

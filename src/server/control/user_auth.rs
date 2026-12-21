@@ -46,6 +46,7 @@ pub const DEFAULT_MINTED_TOKEN_TTL_SECS: u64 = 30 * 86_400;
 const MAX_SSH_CHALLENGES_PER_IP: usize = 16;
 const MAX_SSH_KEYS_PER_SUBJECT: i64 = 50;
 const MAX_PERMISSION_ENTRIES: usize = 100;
+const MAX_REVOCATION_CHAIN_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -526,42 +527,66 @@ async fn check_jti_revocation(
         }
         return Ok(());
     }
-    let row: Option<(i64,)> = sqlx::query_as("SELECT revoked FROM auth_tokens WHERE jti = $1")
-        .bind(&claims.jti)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(?e, "token revocation lookup failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal server error".to_string(),
-            )
-        })?;
-    match row {
-        Some((revoked,)) if revoked != 0 => {
-            Err((StatusCode::UNAUTHORIZED, "token revoked".to_string()))
+    if state.user_auth.require_registered_jti {
+        let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM auth_tokens WHERE jti = $1")
+            .bind(&claims.jti)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| {
+                tracing::error!(?e, "token registration lookup failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal server error".to_string(),
+                )
+            })?;
+        if exists.is_none() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "token jti is not registered".to_string(),
+            ));
         }
-        None if state.user_auth.require_registered_jti => Err((
-            StatusCode::UNAUTHORIZED,
-            "token jti is not registered".to_string(),
-        )),
-        _ => Ok(()),
     }
+    if is_jti_revoked_chain(&state.pool, &claims.jti).await? {
+        return Err((StatusCode::UNAUTHORIZED, "token revoked".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn is_jti_revoked_chain(
+    pool: &SqlitePool,
+    jti: &str,
+) -> Result<bool, (StatusCode, String)> {
+    let mut current = jti.to_string();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..=MAX_REVOCATION_CHAIN_DEPTH {
+        if !seen.insert(current.clone()) {
+            return Ok(true);
+        }
+        let row: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT revoked, parent_jti FROM auth_tokens WHERE jti = $1")
+                .bind(&current)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    tracing::error!(?e, "token revocation chain lookup failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal server error".to_string(),
+                    )
+                })?;
+        match row {
+            Some((revoked, _)) if revoked != 0 => return Ok(true),
+            Some((_, Some(parent))) if !parent.trim().is_empty() => {
+                current = parent;
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 pub async fn is_jti_revoked(pool: &SqlitePool, jti: &str) -> Result<bool, (StatusCode, String)> {
-    let row: Option<(i64,)> = sqlx::query_as("SELECT revoked FROM auth_tokens WHERE jti = $1")
-        .bind(jti)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(?e, "token revocation lookup failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal server error".to_string(),
-            )
-        })?;
-    Ok(matches!(row, Some((revoked,)) if revoked != 0))
+    is_jti_revoked_chain(pool, jti).await
 }
 
 pub async fn mint_user_token(
@@ -571,6 +596,7 @@ pub async fn mint_user_token(
     admin: bool,
     permissions: WarpAccess,
     ttl_secs: u64,
+    parent_jti: Option<&str>,
 ) -> Result<MintedTokenResponse, (StatusCode, String)> {
     let alg = state
         .user_auth
@@ -582,6 +608,13 @@ pub async fn mint_user_token(
                 "server has no PQ token signing key configured".to_string(),
             )
         })?;
+    let perms_json = serde_json::to_string(&permissions).map_err(|e| {
+        tracing::error!(?e, "failed to serialize minted token permissions");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".to_string(),
+        )
+    })?;
     let warp_opt = if permissions.orgs.is_empty() && permissions.networks.is_empty() {
         None
     } else {
@@ -611,14 +644,18 @@ pub async fn mint_user_token(
         })?;
 
     sqlx::query(
-        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
-         VALUES ($1, $2, $3, $4, 0, $5)",
+        "INSERT INTO auth_tokens \
+         (jti, name, subject, expires_at, revoked, created_at, parent_jti, admin, permissions_json) \
+         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)",
     )
     .bind(&claims.jti)
     .bind(token_name)
     .bind(&claims.sub)
     .bind(claims.exp as i64)
     .bind(claims.iat as i64)
+    .bind(parent_jti)
+    .bind(i64::from(admin))
+    .bind(&perms_json)
     .execute(&state.pool)
     .await
     .map_err(|e| {
@@ -855,7 +892,7 @@ pub async fn cli_exchange_handler(
     };
 
     if let Some(ref pjti) = entry.scope.parent_jti {
-        match is_jti_revoked(&state.pool, pjti).await {
+        match is_jti_revoked_chain(&state.pool, pjti).await {
             Ok(true) => {
                 return json_err(StatusCode::UNAUTHORIZED, "parent session has been revoked");
             }
@@ -883,6 +920,7 @@ pub async fn cli_exchange_handler(
         entry.scope.admin,
         entry.scope.permissions,
         ttl_secs,
+        entry.scope.parent_jti.as_deref(),
     )
     .await
     {
@@ -955,25 +993,18 @@ impl From<SshKeyRow> for SshKeySummary {
 fn cap_resource_map(
     requested: &BTreeMap<String, ReadWriteAdmin>,
     caller_map: &BTreeMap<String, ReadWriteAdmin>,
-    eval_caller: impl Fn(&str) -> ReadWriteAdmin,
 ) -> BTreeMap<String, ReadWriteAdmin> {
     let mut capped = BTreeMap::new();
     for (pat, req_p) in requested {
-        let allowed = if pat.contains('*') || pat.contains('?') {
-            let mut m = ReadWriteAdmin::default();
-            if let Some(exact) = caller_map.get(pat) {
-                m.merge_or(exact);
+        let mut allowed = ReadWriteAdmin::default();
+        for (holder_pat, holder_p) in caller_map {
+            if oath::claims::pattern_covered_by(holder_pat, pat, false) {
+                allowed.merge_or(holder_p);
             }
-            if let Some(star) = caller_map.get("*") {
-                m.merge_or(star);
-            }
-            m
-        } else {
-            eval_caller(pat)
-        };
+        }
         let eff = ReadWriteAdmin {
-            read: req_p.read && allowed.read,
-            write: req_p.write && allowed.write,
+            read: req_p.read && (allowed.read || allowed.write || allowed.admin),
+            write: req_p.write && (allowed.write || allowed.admin),
             admin: req_p.admin && allowed.admin,
         };
         if eff.read || eff.write || eff.admin {
@@ -990,10 +1021,8 @@ fn cap_permissions_to_caller(requested: Option<WarpAccess>, caller: &UserIdentit
     if caller.admin {
         return req;
     }
-    let orgs = cap_resource_map(&req.orgs, &caller.permissions.orgs, |o| caller.org_perms(o));
-    let networks = cap_resource_map(&req.networks, &caller.permissions.networks, |n| {
-        caller.network_perms(n)
-    });
+    let orgs = cap_resource_map(&req.orgs, &caller.permissions.orgs);
+    let networks = cap_resource_map(&req.networks, &caller.permissions.networks);
     WarpAccess { orgs, networks }
 }
 
@@ -1073,6 +1102,13 @@ pub async fn add_ssh_key_handler(
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("maximum of {MAX_SSH_KEYS_PER_SUBJECT} SSH keys per user reached"),
+        );
+    }
+
+    if !caller.admin && req.admin == Some(true) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "cannot register admin SSH key without admin privileges",
         );
     }
 
@@ -1388,7 +1424,7 @@ pub async fn ssh_verify_handler(
     }
 
     if let Some(ref pjti) = parent_jti {
-        match is_jti_revoked(&state.pool, pjti).await {
+        match is_jti_revoked_chain(&state.pool, pjti).await {
             Ok(true) => {
                 return json_err(
                     StatusCode::UNAUTHORIZED,
@@ -1420,6 +1456,7 @@ pub async fn ssh_verify_handler(
         admin_int != 0,
         permissions,
         ttl_secs,
+        parent_jti.as_deref(),
     )
     .await
     {

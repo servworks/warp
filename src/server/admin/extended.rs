@@ -279,6 +279,7 @@ pub struct TagDefinitionSummary {
 pub struct NodeGroupSummary {
     pub id: Uuid,
     pub organization_id: String,
+    pub network_id: Uuid,
     pub name: String,
     pub description: String,
     pub endpoint_ids: Vec<String>,
@@ -543,6 +544,16 @@ pub(crate) async fn resolve_org_network(
     network: Option<Uuid>,
 ) -> Result<Uuid> {
     if let Some(id) = network {
+        let found: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM networks WHERE id = $1 AND organization_id = $2 LIMIT 1",
+        )
+        .bind(id.to_string())
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?;
+        if found.is_none() {
+            bail!("network {id} not found in organization {org_id}");
+        }
         return Ok(id);
     }
     let found: Option<(String,)> = sqlx::query_as(
@@ -986,8 +997,8 @@ pub async fn list_tags(pool: &SqlitePool) -> Result<Vec<TagDefinitionSummary>> {
 }
 
 pub async fn list_node_groups(pool: &SqlitePool) -> Result<Vec<NodeGroupSummary>> {
-    let groups: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT ng.id, n.organization_id, ng.name \
+    let groups: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT ng.id, n.organization_id, ng.network_id, ng.name \
          FROM node_groups ng JOIN networks n ON n.id = ng.network_id \
          ORDER BY ng.name ASC",
     )
@@ -1004,11 +1015,12 @@ pub async fn list_node_groups(pool: &SqlitePool) -> Result<Vec<NodeGroupSummary>
     }
     groups
         .into_iter()
-        .map(|(id_raw, organization_id, name)| {
+        .map(|(id_raw, organization_id, net_raw, name)| {
             let endpoint_ids = map.remove(&id_raw).unwrap_or_default();
             Ok(NodeGroupSummary {
                 id: parse_uuid(&id_raw)?,
                 organization_id,
+                network_id: parse_uuid(&net_raw)?,
                 name,
                 description: String::new(),
                 endpoint_ids,

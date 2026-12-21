@@ -27,7 +27,8 @@ use warp::server::relay::{self, RelayArgs};
 #[command(
     name = "warp",
     about = "Warp mesh networking, public edges, relays, and control plane",
-    version = env!("CARGO_PKG_VERSION")
+    version = env!("CARGO_PKG_VERSION"),
+    propagate_version = true
 )]
 struct Cli {
     #[command(flatten)]
@@ -158,8 +159,8 @@ async fn run_control_serve(
     global: &GlobalArgs,
     json_logs: bool,
 ) -> Result<()> {
-    if args.config.is_none() {
-        args.config = global.config.clone();
+    if let Some(cfg) = global.config.clone() {
+        args.config = Some(cfg);
     }
     args.json_logs |= json_logs;
     control::run_serve(args).await
@@ -214,8 +215,10 @@ async fn async_main() -> Result<()> {
         Command::Relay(args) => run_relay(args, g).await,
         Command::Agent(args) => run_agent(args, state_dir, cli.json_logs).await,
         Command::CheckConfig { file } => {
-            let path = file
-                .or_else(|| g.config.clone())
+            let path = g
+                .config
+                .clone()
+                .or(file)
                 .ok_or_else(|| anyhow::anyhow!("config path required; pass --config <path>"))?;
             let _ = warp::server::control::config::ServerFileConfig::load(&path)?;
             let out = serde_json::json!({ "ok": true, "config": path.display().to_string() });
@@ -426,5 +429,11 @@ mod tests {
             Cli::try_parse_from(*argv)
                 .unwrap_or_else(|e| panic!("failed to parse {:?}: {e}", argv));
         }
+    }
+
+    #[test]
+    fn subcommands_propagate_version_flag() {
+        let err = Cli::try_parse_from(["warp", "org", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 }

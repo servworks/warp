@@ -960,3 +960,902 @@ async fn cli_zero_secrets_in_xdg_config_and_json_contract() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn cross_tenant_idor_injection_filtering_and_network_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let (auth_cfg, signer) = build_auth_fixture(&dir);
+    let state = make_app_state(auth_cfg).await;
+    let app = public_router(state.clone());
+
+    let admin_tok = mint_test_jwt(&signer, "admin", "jti-sec-adm", true, None);
+
+    let mut acme_rw_orgs = BTreeMap::new();
+    acme_rw_orgs.insert(
+        "acme".into(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let acme_rw_tok = mint_test_jwt(
+        &signer,
+        "acme-editor",
+        "jti-sec-acme-rw",
+        false,
+        Some(WarpAccess {
+            orgs: acme_rw_orgs,
+            networks: BTreeMap::new(),
+        }),
+    );
+
+    let mut acme_admin_orgs = BTreeMap::new();
+    acme_admin_orgs.insert("acme".into(), ReadWriteAdmin::full());
+    let acme_admin_tok = mint_test_jwt(
+        &signer,
+        "acme-admin",
+        "jti-sec-acme-admin",
+        false,
+        Some(WarpAccess {
+            orgs: acme_admin_orgs,
+            networks: BTreeMap::new(),
+        }),
+    );
+
+    // Create two orgs + two networks.
+    let mut net_ids = std::collections::HashMap::new();
+    let mut org_ids = std::collections::HashMap::new();
+    for (name, slug, net_name) in [("Acme", "acme", "acme-net"), ("Beta", "beta", "beta-net")] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/orgs")
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "name": name, "slug": slug }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let org_v = read_json(resp).await;
+        org_ids.insert(slug, org_v["id"].as_str().unwrap().to_string());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/networks")
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "org": slug, "name": net_name }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let net_v = read_json(resp).await;
+        net_ids.insert(slug, net_v["id"].as_str().unwrap().to_string());
+    }
+
+    let acme_net = net_ids["acme"].clone();
+    let beta_net = net_ids["beta"].clone();
+    let ep_acme = "a".repeat(64);
+    let ep_beta = "b".repeat(64);
+
+    // Register one device in acme-net and one in beta-net.
+    for (ep, org, net, host) in [
+        (&ep_acme, "acme", &acme_net, "acme-box"),
+        (&ep_beta, "beta", &beta_net, "beta-box"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/devices/register")
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "endpoint_id": ep,
+                            "organization_id": org,
+                            "network_id": net,
+                            "hostname": host
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Create one edge in beta.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/edges")
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "org": "beta", "name": "beta-edge", "domain": "beta.edge" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let beta_edge_id = read_json(resp).await["edge"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // C2: cross-tenant network injection rejected on ssh-policies, groups, posture rules, firewall policies.
+    for (uri, body) in [
+        (
+            "/api/v1/admin/ssh-policies",
+            json!({ "org": "acme", "network": beta_net, "name": "p1", "src": "*", "dst": "*" }),
+        ),
+        (
+            "/api/v1/admin/groups",
+            json!({ "org": "acme", "network": beta_net, "name": "g1" }),
+        ),
+        (
+            "/api/v1/admin/groups",
+            json!({ "org": "acme", "network": acme_net, "name": "g2", "endpoints": [ep_beta] }),
+        ),
+        (
+            "/api/v1/admin/posture/rules",
+            json!({ "org": "acme", "network": beta_net, "name": "r1", "expression": "true" }),
+        ),
+        (
+            "/api/v1/admin/policies",
+            json!({
+                "org": "acme",
+                "network": beta_net,
+                "name": "fw1",
+                "action": "allow",
+                "src": "*",
+                "dst": "*"
+            }),
+        ),
+        (
+            "/api/v1/admin/domains",
+            json!({ "org": "acme", "domain": "evil.acme.test", "edge": beta_edge_id }),
+        ),
+        (
+            "/api/v1/admin/tunnels",
+            json!({ "endpoint": ep_acme, "local_port": 8080, "subdomain": "app", "edge": beta_edge_id }),
+        ),
+        (
+            "/api/v1/admin/routes/subnets",
+            json!({ "network": acme_net, "endpoint": ep_beta, "cidr": "10.99.0.0/24" }),
+        ),
+        (
+            "/api/v1/admin/routes/hostnames",
+            json!({ "network": acme_net, "endpoint": ep_beta, "hostname": "db.int", "target_ip": "10.99.0.2" }),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("Authorization", format!("Bearer {acme_rw_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for cross-tenant injection on {uri} with {body}"
+        );
+    }
+
+    // Create resources in both acme and beta to verify cross-tenant list filtering & network-scoped listing.
+    let mut tunnel_ids = std::collections::HashMap::new();
+    for (slug, ep, net, sub) in [
+        ("acme", &ep_acme, &acme_net, "acme-app"),
+        ("beta", &ep_beta, &beta_net, "beta-app"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/tunnels")
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "endpoint": ep, "local_port": 8080, "subdomain": sub }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let tid = read_json(resp).await["id"].as_str().unwrap().to_string();
+        tunnel_ids.insert(slug, tid.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/admin/tunnels/{tid}/rules"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "kind": "path", "match_pattern": "/api/*", "target_port": 8081 })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        for (uri, payload) in [
+            (
+                "/api/v1/admin/routes/subnets",
+                json!({ "network": net, "endpoint": ep, "cidr": format!("10.{}.0.0/24", if slug == "acme" { 10 } else { 20 }) }),
+            ),
+            (
+                "/api/v1/admin/routes/hostnames",
+                json!({ "network": net, "endpoint": ep, "hostname": format!("{slug}.internal"), "target_ip": "10.0.0.5" }),
+            ),
+            (
+                "/api/v1/admin/serves",
+                json!({ "endpoint": ep, "local_port": 3000, "hostname": format!("{slug}-svc") }),
+            ),
+            ("/api/v1/admin/enroll-tokens", json!({ "network": net })),
+            (
+                "/api/v1/admin/policies",
+                json!({ "org": slug, "network": net, "name": format!("{slug}-fw"), "action": "allow", "src": "*", "dst": "*" }),
+            ),
+            (
+                "/api/v1/admin/ssh-policies",
+                json!({ "org": slug, "network": net, "name": format!("{slug}-ssh"), "src": "*", "dst": "*" }),
+            ),
+            (
+                "/api/v1/admin/posture/rules",
+                json!({ "org": slug, "network": net, "name": format!("{slug}-pos"), "expression": "true" }),
+            ),
+            (
+                "/api/v1/admin/groups",
+                json!({ "org": slug, "network": net, "name": format!("{slug}-grp"), "endpoints": [ep] }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("Authorization", format!("Bearer {admin_tok}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "seed {uri} for {slug}");
+        }
+    }
+
+    // C3: acme reader sees only acme's tunnel-rules, subnet-routes, hostname-routes; querying beta returns 403.
+    for (uri, key) in [
+        ("/api/v1/admin/tunnels/rules", "rules"),
+        ("/api/v1/admin/routes/subnets", "subnet_routes"),
+        ("/api/v1/admin/routes/hostnames", "hostname_routes"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("Authorization", format!("Bearer {acme_rw_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "list {uri}");
+        let v = read_json(resp).await;
+        assert_eq!(v[key].as_array().unwrap().len(), 1, "filtered {uri}");
+    }
+
+    for forbidden_uri in [
+        format!("/api/v1/admin/tunnels/rules?tunnel={}", tunnel_ids["beta"]),
+        format!("/api/v1/admin/routes/subnets?network={beta_net}"),
+        format!("/api/v1/admin/routes/hostnames?network={beta_net}"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&forbidden_uri)
+                    .header("Authorization", format!("Bearer {acme_rw_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={forbidden_uri}");
+    }
+
+    // C3: policies/diff & policies/drift without org rejected for non-admin.
+    for uri in [
+        "/api/v1/admin/policies/diff",
+        "/api/v1/admin/policies/drift",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("Authorization", format!("Bearer {acme_rw_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        json!({ "content": r#"{"version":1,"rules":[]}"# }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "no-org {uri}");
+    }
+
+    // M2: network-scoped token lists only acme-net resources across all 8 endpoints.
+    let mut acme_net_read = BTreeMap::new();
+    acme_net_read.insert(
+        "acme-net".into(),
+        ReadWriteAdmin {
+            read: true,
+            write: false,
+            admin: false,
+        },
+    );
+    let net_tok = mint_test_jwt(
+        &signer,
+        "net-reader",
+        "jti-sec-net-read",
+        false,
+        Some(WarpAccess {
+            orgs: BTreeMap::new(),
+            networks: acme_net_read,
+        }),
+    );
+    for (uri, key) in [
+        ("/api/v1/admin/devices", "devices"),
+        ("/api/v1/admin/enroll-tokens", "enrollment_tokens"),
+        ("/api/v1/admin/tunnels", "tunnels"),
+        ("/api/v1/admin/serves", "serves"),
+        ("/api/v1/admin/policies", "policies"),
+        ("/api/v1/admin/ssh-policies", "ssh_policies"),
+        ("/api/v1/admin/posture/rules", "posture_rules"),
+        ("/api/v1/admin/groups", "groups"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("Authorization", format!("Bearer {net_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "net-scoped {uri}");
+        let v = read_json(resp).await;
+        assert_eq!(
+            v[key].as_array().unwrap().len(),
+            1,
+            "net-scoped token must see exactly 1 item on {uri}"
+        );
+    }
+
+    // H1: ssh-sessions/{id}/kill rejects unauthorized body.endpoint_id.
+    let ssh_sid = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO ssh_sessions (id, organization_id, network_id, src_endpoint_id, dst_endpoint_id, target_user, status) \
+         VALUES ($1, $2, $3, $4, $4, 'root', 'active')",
+    )
+    .bind(ssh_sid.to_string())
+    .bind(&org_ids["acme"])
+    .bind(&acme_net)
+    .bind(&ep_acme)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/ssh-sessions/{ssh_sid}/kill"))
+                .header("Authorization", format!("Bearer {acme_rw_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({ "endpoint_id": ep_beta }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let status_after_reject: String =
+        sqlx::query_scalar("SELECT status FROM ssh_sessions WHERE id = $1")
+            .bind(ssh_sid.to_string())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_after_reject, "active");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/ssh-sessions/{ssh_sid}/kill"))
+                .header("Authorization", format!("Bearer {acme_rw_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // H3: org-admin cannot create a global admin via invite_user; invalid role rejected.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/users")
+                .header("Authorization", format!("Bearer {acme_admin_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "Bad", "email": "bad@acme.test", "role": "superadmin", "org": "acme" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/users")
+                .header("Authorization", format!("Bearer {acme_admin_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "OrgAdm", "email": "orgadm@acme.test", "role": "admin", "org": "acme" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let invited = read_json(resp).await;
+    let uid = invited["id"].as_str().unwrap();
+    assert_eq!(invited["role"], "member");
+    let db_user_role: String = sqlx::query_scalar(r#"SELECT role FROM "user" WHERE id = $1"#)
+        .bind(uid)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(db_user_role, "member");
+    let db_member_role: String = sqlx::query_scalar("SELECT role FROM member WHERE user_id = $1")
+        .bind(uid)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(db_member_role, "admin");
+}
+
+#[tokio::test]
+async fn token_hardening_audiences_atomic_rotation_and_transitive_parent_jti() {
+    let dir = tempfile::tempdir().unwrap();
+    let (auth_cfg, signer) = build_auth_fixture(&dir);
+    let state = make_app_state(auth_cfg).await;
+    let app = public_router(state.clone());
+
+    let admin_tok = mint_test_jwt(&signer, "admin", "jti-tok-adm", true, None);
+    let mut prod_orgs = BTreeMap::new();
+    prod_orgs.insert(
+        "prod*".into(),
+        ReadWriteAdmin {
+            read: true,
+            write: true,
+            admin: false,
+        },
+    );
+    let alice_parent_jti = "jti-alice-root";
+    let alice_tok = mint_test_jwt(
+        &signer,
+        "alice",
+        alice_parent_jti,
+        false,
+        Some(WarpAccess {
+            orgs: prod_orgs,
+            networks: BTreeMap::new(),
+        }),
+    );
+
+    // H4: non-admin cannot mint cross-service audiences.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("Authorization", format!("Bearer {alice_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "cross", "audiences": ["bank"], "ttl_seconds": 600 })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // L1: non-admin SSH key with admin: true -> 403; prefix-glob narrowing "prod-eu*" is preserved.
+    let key_path = dir.path().join("id_ed25519");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", "alice@test", "-f"])
+            .arg(&key_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pubkey = std::fs::read_to_string(key_path.with_extension("pub")).unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/ssh-keys")
+                .header("Authorization", format!("Bearer {alice_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "adm-try", "public_key": pubkey, "admin": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/ssh-keys")
+                .header("Authorization", format!("Bearer {alice_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "eu-narrow",
+                        "public_key": pubkey,
+                        "permissions": {
+                            "orgs": {
+                                "prod-eu*": { "read": true, "write": false, "admin": false }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created_key = read_json(resp).await;
+    let stored_perms: String =
+        sqlx::query_scalar("SELECT permissions_json FROM user_ssh_keys WHERE id = $1")
+            .bind(created_key["id"].as_str().unwrap())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    let parsed_perms: WarpAccess = serde_json::from_str(&stored_perms).unwrap();
+    assert!(
+        parsed_perms.orgs.contains_key("prod-eu*"),
+        "prefix-glob narrowing prod-eu* must not be stripped"
+    );
+
+    // M3 + H2: Token A (alice_tok) mints Token B (narrower perms), Token B mints Token C.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("Authorization", format!("Bearer {alice_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "tok-b",
+                        "ttl_seconds": 3600,
+                        "permissions": {
+                            "orgs": {
+                                "prod-eu*": { "read": true, "write": false, "admin": false }
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let tok_b = read_json(resp).await;
+    let tok_b_str = tok_b["token"].as_str().unwrap().to_string();
+    let tok_b_jti = tok_b["jti"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("Authorization", format!("Bearer {tok_b_str}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "tok-c", "ttl_seconds": 1800 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let tok_c = read_json(resp).await;
+    let tok_c_str = tok_c["token"].as_str().unwrap().to_string();
+    let tok_c_jti = tok_c["jti"].as_str().unwrap().to_string();
+
+    // Rotate Token C using admin_tok: replacement MUST preserve Token C's non-admin & prod-eu*:read perms.
+    let (r1, r2) = tokio::join!(
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{tok_c_jti}/rotate"))
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{tok_c_jti}/rotate"))
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    let statuses = [r1.status(), r2.status()];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::CONFLICT),
+        "atomic concurrent rotate must yield one 200 and one 409, got {statuses:?}"
+    );
+    let ok_resp = if r1.status() == StatusCode::OK {
+        r1
+    } else {
+        r2
+    };
+    let tok_d = read_json(ok_resp).await;
+    let tok_d_str = tok_d["token"].as_str().unwrap().to_string();
+    let tok_d_jti = tok_d["jti"].as_str().unwrap().to_string();
+
+    // Verify rotated Token D is NOT escalated to admin (admin rotated it, but D stays non-admin).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/whoami")
+                .header("Authorization", format!("Bearer {tok_d_str}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let who_d = read_json(resp).await;
+    assert_eq!(who_d["admin"], false);
+
+    // Old Token C is revoked and cannot be rotated again -> 409.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{tok_c_jti}/rotate"))
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/whoami")
+                .header("Authorization", format!("Bearer {tok_c_str}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Expired token cannot be rotated -> 409.
+    sqlx::query(
+        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
+         VALUES ('expired-jti', 'old', 'alice', 1, 0, 1)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens/expired-jti/rotate")
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // Non-admin caller with narrower perms cannot rotate wider-perm token of same subject -> 403.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("Authorization", format!("Bearer {alice_tok}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({ "name": "wide-alice", "ttl_seconds": 600 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let wide_jti = read_json(resp).await["jti"].as_str().unwrap().to_string();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/tokens/{wide_jti}/rotate"))
+                .header("Authorization", format!("Bearer {tok_d_str}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // M3: Revoking root Token A cascades transitively through Token B -> Token D!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/tokens/{alice_parent_jti}"))
+                .header("Authorization", format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    for (label, tok) in [("tok_b", &tok_b_str), ("tok_d", &tok_d_str)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/whoami")
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "transitive parent revocation must reject {label}"
+        );
+    }
+
+    // Also verify tok_b_jti and tok_d_jti report revoked via is_jti_revoked_chain,
+    // plus cycle & depth > 16 fail-closed behavior.
+    assert!(
+        warp::server::control::user_auth::is_jti_revoked_chain(&state.pool, &tok_b_jti)
+            .await
+            .unwrap()
+    );
+    assert!(
+        warp::server::control::user_auth::is_jti_revoked_chain(&state.pool, &tok_d_jti)
+            .await
+            .unwrap()
+    );
+
+    // Cycle: cyc-a -> cyc-b -> cyc-a => fail closed (true).
+    sqlx::query(
+        "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at, parent_jti) \
+         VALUES ('cyc-a', 'c', 'u', 9999999999, 0, 1, 'cyc-b'), \
+                ('cyc-b', 'c', 'u', 9999999999, 0, 1, 'cyc-a')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert!(
+        warp::server::control::user_auth::is_jti_revoked_chain(&state.pool, "cyc-a")
+            .await
+            .unwrap()
+    );
+
+    // Depth > 16 chain => fail closed (true).
+    for i in 0..18 {
+        let parent = if i == 17 {
+            None
+        } else {
+            Some(format!("deep-{}", i + 1))
+        };
+        sqlx::query(
+            "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at, parent_jti) \
+             VALUES ($1, 'd', 'u', 9999999999, 0, 1, $2)",
+        )
+        .bind(format!("deep-{i}"))
+        .bind(parent)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    assert!(
+        warp::server::control::user_auth::is_jti_revoked_chain(&state.pool, "deep-0")
+            .await
+            .unwrap()
+    );
+}

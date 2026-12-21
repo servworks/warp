@@ -504,14 +504,27 @@ audience = "warp"
     let base_url = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
     let http = reqwest::Client::new();
 
-    // Alice registers SSH key attempting admin: true (must be capped to admin: false!)
-    let add_resp = http
+    // Alice cannot register an SSH key with admin: true -> 403
+    let admin_try = http
         .post(format!("{base_url}api/v1/auth/ssh-keys"))
         .header("Authorization", format!("Bearer {alice_tok}"))
         .json(&serde_json::json!({
             "name": "laptop",
             "public_key": pubkey_text,
             "admin": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_try.status(), StatusCode::FORBIDDEN);
+
+    // Alice registers SSH key with non-admin scope -> 201
+    let add_resp = http
+        .post(format!("{base_url}api/v1/auth/ssh-keys"))
+        .header("Authorization", format!("Bearer {alice_tok}"))
+        .json(&serde_json::json!({
+            "name": "laptop",
+            "public_key": pubkey_text
         }))
         .send()
         .await

@@ -46,6 +46,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0004_ssh_key_parent_jti.sql",
         include_str!("../migrations/0004_ssh_key_parent_jti.sql"),
     ),
+    (
+        "0005_token_parent_jti_and_scope.sql",
+        include_str!("../migrations/0005_token_parent_jti_and_scope.sql"),
+    ),
 ];
 
 pub(crate) const SYSTEM_USER_ID: &str = "warp-system";
@@ -516,7 +520,7 @@ pub struct IssuedToken {
 }
 
 pub async fn run(args: AdminArgs, global: &GlobalArgs) -> Result<()> {
-    let server_config_path = args.server_config.clone().or_else(|| global.config.clone());
+    let server_config_path = global.config.clone().or_else(|| args.server_config.clone());
     match args.command {
         AdminCommand::GenKey { alg, out } => {
             if let Some(a) = alg {
@@ -537,7 +541,10 @@ pub async fn run(args: AdminArgs, global: &GlobalArgs) -> Result<()> {
             return Ok(());
         }
         AdminCommand::CheckConfig { file } => {
-            let path = file
+            let path = global
+                .config
+                .clone()
+                .or(file)
                 .or(server_config_path)
                 .ok_or_else(|| anyhow::anyhow!("config path required; pass --config <path>"))?;
             let _ = ServerFileConfig::load(&path)?;
@@ -1291,6 +1298,8 @@ async fn run_auth_token(
                 resolved_issuer,
                 Some(default_aud),
             )?;
+            let perms_json = serde_json::to_string(&warp_perms.clone().unwrap_or_default())
+                .context("serialize token permissions")?;
             let servworks = ServworksClaims {
                 admin,
                 warp: warp_perms,
@@ -1309,14 +1318,17 @@ async fn run_auth_token(
                 )?;
 
             sqlx::query(
-                "INSERT INTO auth_tokens (jti, name, subject, expires_at, revoked, created_at) \
-                 VALUES ($1, $2, $3, $4, 0, $5)",
+                "INSERT INTO auth_tokens \
+                 (jti, name, subject, expires_at, revoked, created_at, parent_jti, admin, permissions_json) \
+                 VALUES ($1, $2, $3, $4, 0, $5, NULL, $6, $7)",
             )
             .bind(&claims.jti)
             .bind(&name)
             .bind(&sub)
             .bind(claims.exp as i64)
             .bind(claims.iat as i64)
+            .bind(i64::from(admin))
+            .bind(&perms_json)
             .execute(pool)
             .await
             .context("insert auth_tokens row (run `warp admin db migrate` first)")?;

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::client::cli::cmds_bootstrap;
 use crate::client::cli::cmds_posture::{self, PostureCheckArgs};
-use crate::client::cli::server_config::WARP_APP;
+use crate::client::cli::server_config::{WARP_APP, encode_uri_component};
 
 #[derive(Subcommand, Debug)]
 pub enum DeviceCommand {
@@ -223,7 +223,7 @@ pub async fn run_device(
         DeviceCommand::Ls { org } => {
             let api = global.api_client(WARP_APP, "warp").await?;
             let path = match org {
-                Some(o) => format!("/api/v1/admin/devices?org={o}"),
+                Some(o) => format!("/api/v1/admin/devices?org={}", encode_uri_component(&o)),
                 None => "/api/v1/admin/devices".into(),
             };
             let val = api.get_json(&path).await?;
@@ -274,10 +274,20 @@ pub async fn run_device(
                 )
                 .await?;
             emit_output(global, &val, |fmt| {
+                let assigned_ip = val["snapshot"]["memberships"][0]["assigned_ipv4"]
+                    .as_str()
+                    .or_else(|| val["snapshot"]["memberships"][0]["assigned_ip"].as_str())
+                    .or_else(|| val["assigned_ip"].as_str())
+                    .unwrap_or("-");
                 print_kv(
                     &[
                         ("Endpoint", endpoint_id),
-                        ("IP", val["assigned_ip"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Network",
+                            val["network_name"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        ("Status", val["status"].as_str().unwrap_or("-").to_owned()),
+                        ("IP", assigned_ip.to_owned()),
                     ],
                     fmt,
                 );
@@ -287,7 +297,10 @@ pub async fn run_device(
             let api = global.api_client(WARP_APP, "warp").await?;
             let val = api
                 .post_json(
-                    &format!("/api/v1/admin/devices/{endpoint_id}/approve"),
+                    &format!(
+                        "/api/v1/admin/devices/{}/approve",
+                        encode_uri_component(&endpoint_id)
+                    ),
                     &json!({}),
                 )
                 .await?;
@@ -299,7 +312,10 @@ pub async fn run_device(
             let api = global.api_client(WARP_APP, "warp").await?;
             let val = api
                 .post_json(
-                    &format!("/api/v1/admin/devices/{endpoint_id}/suspend"),
+                    &format!(
+                        "/api/v1/admin/devices/{}/suspend",
+                        encode_uri_component(&endpoint_id)
+                    ),
                     &json!({}),
                 )
                 .await?;
@@ -312,7 +328,10 @@ pub async fn run_device(
             let val = api
                 .request_json::<Value>(
                     reqwest::Method::DELETE,
-                    &format!("/api/v1/admin/devices/{endpoint_id}"),
+                    &format!(
+                        "/api/v1/admin/devices/{}",
+                        encode_uri_component(&endpoint_id)
+                    ),
                     None,
                 )
                 .await?;
@@ -327,7 +346,10 @@ pub async fn run_device(
             let api = global.api_client(WARP_APP, "warp").await?;
             let val = api
                 .post_json(
-                    &format!("/api/v1/admin/devices/{endpoint_id}/exit-node"),
+                    &format!(
+                        "/api/v1/admin/devices/{}/exit-node",
+                        encode_uri_component(&endpoint_id)
+                    ),
                     &json!({ "enabled": enabled }),
                 )
                 .await?;
@@ -350,7 +372,10 @@ pub async fn run_device(
             let api = global.api_client(WARP_APP, "warp").await?;
             let val = api
                 .post_json(
-                    &format!("/api/v1/admin/devices/{endpoint_id}/send-consent"),
+                    &format!(
+                        "/api/v1/admin/devices/{}/send-consent",
+                        encode_uri_component(&endpoint_id)
+                    ),
                     &json!({ "mode": mode, "inbox_path": inbox_path, "pin_blobs": pin_blobs }),
                 )
                 .await?;
@@ -363,7 +388,10 @@ pub async fn run_device(
                 if let Some(ep) = endpoint {
                     let api = global.api_client(WARP_APP, "warp").await?;
                     let val = api
-                        .get_json(&format!("/api/v1/admin/devices/{ep}/labels"))
+                        .get_json(&format!(
+                            "/api/v1/admin/devices/{}/labels",
+                            encode_uri_component(&ep)
+                        ))
                         .await?;
                     emit_output(global, &val, |fmt| {
                         let mut t = Table::new(&["KEY", "VALUE"]);
@@ -403,7 +431,10 @@ pub async fn run_device(
                         };
                         let res = api
                             .post_json(
-                                &format!("/api/v1/admin/devices/{ep}/labels"),
+                                &format!(
+                                    "/api/v1/admin/devices/{}/labels",
+                                    encode_uri_component(&ep)
+                                ),
                                 &json!({ "key": k, "value": v }),
                             )
                             .await?;
@@ -422,7 +453,11 @@ pub async fn run_device(
                     let val = api
                         .request_json::<Value>(
                             reqwest::Method::DELETE,
-                            &format!("/api/v1/admin/devices/{ep}/labels/{key}"),
+                            &format!(
+                                "/api/v1/admin/devices/{}/labels/{}",
+                                encode_uri_component(&ep),
+                                encode_uri_component(&key)
+                            ),
                             None,
                         )
                         .await?;
@@ -439,7 +474,10 @@ pub async fn run_device(
                 if let Some(ep) = endpoint {
                     let api = global.api_client(WARP_APP, "warp").await?;
                     let val = api
-                        .get_json(&format!("/api/v1/admin/devices/{ep}/tags"))
+                        .get_json(&format!(
+                            "/api/v1/admin/devices/{}/tags",
+                            encode_uri_component(&ep)
+                        ))
                         .await?;
                     emit_output(global, &val, |fmt| {
                         let mut t = Table::new(&["TAG"]);
@@ -452,7 +490,12 @@ pub async fn run_device(
                     })
                 } else if let Some(o) = org {
                     let api = global.api_client(WARP_APP, "warp").await?;
-                    let val = api.get_json(&format!("/api/v1/admin/tags?org={o}")).await?;
+                    let val = api
+                        .get_json(&format!(
+                            "/api/v1/admin/tags?org={}",
+                            encode_uri_component(&o)
+                        ))
+                        .await?;
                     emit_output(global, &val, |fmt| {
                         let mut t = Table::new(&["ID", "ORG", "NAME", "AUTO_APPROVE"]);
                         if let Some(arr) = val["tags"].as_array() {
@@ -493,7 +536,7 @@ pub async fn run_device(
                     let api = global.api_client(WARP_APP, "warp").await?;
                     let val = api
                         .post_json(
-                            &format!("/api/v1/admin/devices/{ep}/tags"),
+                            &format!("/api/v1/admin/devices/{}/tags", encode_uri_component(&ep)),
                             &json!({ "tag": tag }),
                         )
                         .await?;
@@ -536,7 +579,7 @@ pub async fn run_device(
                     let val = api
                         .request_json::<Value>(
                             reqwest::Method::DELETE,
-                            &format!("/api/v1/admin/tags/{tag}"),
+                            &format!("/api/v1/admin/tags/{}", encode_uri_component(&tag)),
                             None,
                         )
                         .await?;
@@ -548,7 +591,11 @@ pub async fn run_device(
                     let val = api
                         .request_json::<Value>(
                             reqwest::Method::DELETE,
-                            &format!("/api/v1/admin/devices/{ep}/tags/{tag}"),
+                            &format!(
+                                "/api/v1/admin/devices/{}/tags/{}",
+                                encode_uri_component(&ep),
+                                encode_uri_component(&tag)
+                            ),
                             None,
                         )
                         .await?;
@@ -565,7 +612,7 @@ pub async fn run_device(
                 let api = global.api_client(WARP_APP, "warp").await?;
                 let val = api
                     .patch_json(
-                        &format!("/api/v1/admin/devices/{ep}/expiry"),
+                        &format!("/api/v1/admin/devices/{}/expiry", encode_uri_component(&ep)),
                         &json!({ "duration": duration }),
                     )
                     .await?;
@@ -595,7 +642,8 @@ pub async fn run_device(
                 let api = global.api_client(WARP_APP, "warp").await?;
                 let val = api
                     .get_json(&format!(
-                        "/api/v1/admin/posture/attributes?endpoint_id={endpoint_id}"
+                        "/api/v1/admin/posture/attributes?endpoint_id={}",
+                        encode_uri_component(&endpoint_id)
                     ))
                     .await?;
                 emit_output(global, &val, |fmt| {
@@ -613,7 +661,10 @@ pub async fn run_device(
                 match command {
                     PostureRuleCommand::Ls { org } => {
                         let path = match org {
-                            Some(o) => format!("/api/v1/admin/posture/rules?org={o}"),
+                            Some(o) => format!(
+                                "/api/v1/admin/posture/rules?org={}",
+                                encode_uri_component(&o)
+                            ),
                             None => "/api/v1/admin/posture/rules".into(),
                         };
                         let val = api.get_json(&path).await?;
@@ -748,7 +799,10 @@ pub async fn run_device(
                     let val = api
                         .request_json::<Value>(
                             reqwest::Method::DELETE,
-                            &format!("/api/v1/admin/enroll-tokens/{token_hash}"),
+                            &format!(
+                                "/api/v1/admin/enroll-tokens/{}",
+                                encode_uri_component(&token_hash)
+                            ),
                             None,
                         )
                         .await?;
