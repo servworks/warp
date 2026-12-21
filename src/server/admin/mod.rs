@@ -1,4 +1,4 @@
-mod extended;
+pub(crate) mod extended;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use base64::Engine;
 use clap::{Args, Subcommand};
 use ed25519_dalek::SigningKey;
 use jiff::Timestamp;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use rand::RngExt;
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -24,13 +25,11 @@ use crate::server::control::jwt::{
 };
 use crate::server::control::token_hash::hash_token;
 use extended::{
-    ApiKeyAdminCommand, ApiKeySummary, AuditLogSummary, CaAdminCommand, DomainAdminCommand,
-    DomainSummary, GroupAdminCommand, HostnameRouteSummary, InternalCaSummary, NodeGroupSummary,
-    OpsSnapshotSummary, PolicyAdminCommand, PolicyRuleSummary, PostureAdminCommand,
-    PostureDefinitionSummary, PostureEvaluationSummary, RoleAdminCommand, RoleSummary,
-    RouteAdminCommand, ServeAdminCommand, ServeSummary, SshAdminCommand, SshPolicySummary,
-    SshSessionSummary, SubnetRouteSummary, TagAdminCommand, TagDefinitionSummary,
-    TransferAdminCommand, TransferSummary, TunnelRuleSummary, UserAdminCommand, UserSummary,
+    ApiKeySummary, AuditLogSummary, CaAdminCommand, DomainSummary, HostnameRouteSummary,
+    InternalCaSummary, NodeGroupSummary, OpsSnapshotSummary, PolicyRuleSummary,
+    PostureDefinitionSummary, PostureEvaluationSummary, RoleSummary, ServeSummary,
+    SshPolicySummary, SshSessionSummary, SubnetRouteSummary, TagDefinitionSummary, TransferSummary,
+    TunnelRuleSummary, UserSummary,
 };
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
@@ -43,9 +42,13 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0003_s3_offload.sql",
         include_str!("../migrations/0003_s3_offload.sql"),
     ),
+    (
+        "0004_ssh_key_parent_jti.sql",
+        include_str!("../migrations/0004_ssh_key_parent_jti.sql"),
+    ),
 ];
 
-const SYSTEM_USER_ID: &str = "warp-system";
+pub(crate) const SYSTEM_USER_ID: &str = "warp-system";
 const DEFAULT_DATABASE_URL: &str = "sqlite:///var/lib/warp/warp.db?mode=rwc";
 
 #[derive(Args, Debug)]
@@ -54,13 +57,9 @@ pub struct AdminArgs {
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: Option<String>,
 
-    /// Optional server TOML config file (used by `admin token create`)
-    #[arg(long, env = "WARP_SERVER_CONFIG", global = true)]
-    pub config: Option<PathBuf>,
-
-    /// Emit machine-readable JSON output
-    #[arg(long, global = true)]
-    pub json: bool,
+    /// Optional server TOML config file (or use global --config / WARP_SERVER_CONFIG)
+    #[arg(long = "server-config", env = "WARP_SERVER_CONFIG", hide = true)]
+    pub server_config: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: AdminCommand,
@@ -73,121 +72,31 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: DbCommand,
     },
-    /// Generate cryptographic secrets for a Warp deployment
-    GenKey,
-    /// Summary counts across the control plane
-    Stats,
-    /// Full control-plane inventory snapshot
-    Snapshot,
-    /// Manage organizations
-    Org {
-        #[command(subcommand)]
-        command: OrgCommand,
+    /// Generate cryptographic secrets or PQ token signing keys
+    GenKey {
+        /// Optional PQ token algorithm (hs512 or mldsa65) instead of control-plane secrets
+        #[arg(long)]
+        alg: Option<String>,
+        /// Output path when generating a PQ token signing key
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
-    /// Manage overlay networks
-    Network {
-        #[command(subcommand)]
-        command: NetworkCommand,
-    },
-    /// Manage public edge nodes
-    Edge {
-        #[command(subcommand)]
-        command: EdgeAdminCommand,
-    },
-    /// Manage connectivity relays
-    Relay {
-        #[command(subcommand)]
-        command: RelayAdminCommand,
-    },
-    /// Manage enrolled devices
-    Device {
-        #[command(subcommand)]
-        command: DeviceAdminCommand,
-    },
-    /// Inspect, create, or delete public tunnels and routing rules
-    Tunnel {
-        #[command(subcommand)]
-        command: TunnelAdminCommand,
-    },
-    /// Manage subnet and internal hostname routes
-    Route {
-        #[command(subcommand)]
-        command: RouteAdminCommand,
-    },
-    /// Manage private mesh serves
-    Serve {
-        #[command(subcommand)]
-        command: ServeAdminCommand,
-    },
-    /// Manage SSH sessions and access policies
-    Ssh {
-        #[command(subcommand)]
-        command: SshAdminCommand,
-    },
-    /// Manage peer file transfers
-    Transfer {
-        #[command(subcommand)]
-        command: TransferAdminCommand,
-    },
-    /// Manage custom domains
-    Domain {
-        #[command(subcommand)]
-        command: DomainAdminCommand,
-    },
-    /// Manage organization internal CAs
+    /// Manage organization internal CAs (local SQLite)
     Ca {
         #[command(subcommand)]
         command: CaAdminCommand,
     },
-    /// Manage ACL policy rules
-    Policy {
-        #[command(subcommand)]
-        command: PolicyAdminCommand,
+    /// Validate a Warp server TOML config file and exit
+    CheckConfig {
+        /// Path to server TOML config file (defaults to global --config or WARP_SERVER_CONFIG)
+        #[arg(long = "file", env = "WARP_SERVER_CONFIG")]
+        file: Option<PathBuf>,
     },
-    /// Manage posture definitions and enforcement
-    Posture {
-        #[command(subcommand)]
-        command: PostureAdminCommand,
-    },
-    /// Manage organization tag definitions
-    Tag {
-        #[command(subcommand)]
-        command: TagAdminCommand,
-    },
-    /// Manage node groups
-    Group {
-        #[command(subcommand)]
-        command: GroupAdminCommand,
-    },
-    /// Manage users
-    User {
-        #[command(subcommand)]
-        command: UserAdminCommand,
-    },
-    /// Manage organization roles
-    Role {
-        #[command(subcommand)]
-        command: RoleAdminCommand,
-    },
-    /// Manage scoped API keys
-    ApiKey {
-        #[command(subcommand)]
-        command: ApiKeyAdminCommand,
-    },
-    /// Manage post-quantum auth tokens and signing keys
+    /// Offline PQ auth token bootstrap (local SQLite)
+    #[command(hide = true)]
     Token {
         #[command(subcommand)]
         command: TokenAdminCommand,
-    },
-    /// Manage device enrollment tokens
-    EnrollToken {
-        #[command(subcommand)]
-        command: EnrollTokenAdminCommand,
-    },
-    /// Audit log utilities
-    Audit {
-        #[command(subcommand)]
-        command: AuditAdminCommand,
     },
 }
 
@@ -195,195 +104,6 @@ pub enum AdminCommand {
 pub enum DbCommand {
     /// Apply pending embedded SQLite migrations
     Migrate,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum OrgCommand {
-    /// List organizations
-    List,
-    /// Create an organization
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        slug: String,
-        #[arg(long)]
-        id: Option<String>,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        quick_enroll: bool,
-    },
-    /// Delete an organization by id or slug
-    Delete { org: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum NetworkCommand {
-    /// List networks
-    List {
-        #[arg(long)]
-        org: Option<String>,
-    },
-    /// Create a network in an organization
-    Create {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = "10.7.0.0/24")]
-        cidr: String,
-        #[arg(long, default_value_t = 1280)]
-        mtu: i32,
-        #[arg(long, default_value = "allow")]
-        default_action: String,
-    },
-    /// Delete a network by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum EdgeAdminCommand {
-    /// List registered edges
-    List {
-        #[arg(long)]
-        org: Option<String>,
-    },
-    /// Create an edge and issue a one-time registration token
-    Create {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        domain: String,
-        #[arg(long, default_value = "unknown")]
-        region: String,
-        #[arg(long, default_value_t = 100)]
-        capacity_limit: i32,
-        #[arg(long, default_value_t = 60)]
-        token_ttl_minutes: i64,
-    },
-    /// Issue a fresh one-time registration token for an edge
-    Token {
-        edge_id: Uuid,
-        #[arg(long, default_value_t = 60)]
-        ttl_minutes: i64,
-    },
-    /// Delete an edge by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RelayAdminCommand {
-    /// List connectivity relays
-    List {
-        #[arg(long)]
-        org: Option<String>,
-    },
-    /// Create a relay and issue a one-time registration token
-    Create {
-        #[arg(long)]
-        org: Option<String>,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        url: String,
-        #[arg(long, default_value = "unknown")]
-        region: String,
-        #[arg(long, default_value_t = 60)]
-        token_ttl_minutes: i64,
-    },
-    /// Issue a fresh one-time registration token for a relay
-    Token {
-        relay_id: Uuid,
-        #[arg(long, default_value_t = 60)]
-        ttl_minutes: i64,
-    },
-    /// Delete a relay by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum DeviceAdminCommand {
-    /// List devices and network memberships
-    List {
-        #[arg(long)]
-        org: Option<String>,
-    },
-    /// Activate pending memberships for a device
-    Approve { endpoint_id: String },
-    /// Suspend all memberships for a device
-    Suspend { endpoint_id: String },
-    /// Delete a device by endpoint_id
-    Delete { endpoint_id: String },
-    /// Attach a tag to a device
-    TagAdd { endpoint_id: String, tag: String },
-    /// Remove a tag from a device
-    TagRemove { endpoint_id: String, tag: String },
-    /// Set a key/value label on a device
-    LabelSet {
-        endpoint_id: String,
-        key: String,
-        value: String,
-    },
-    /// Delete a label key from a device
-    LabelDelete { endpoint_id: String, key: String },
-    /// Enable or disable exit-node routing on a device
-    ExitNode {
-        endpoint_id: String,
-        #[arg(long, action = clap::ArgAction::Set)]
-        enabled: bool,
-    },
-    /// Set peer file-send consent mode for a device
-    SendConsent {
-        endpoint_id: String,
-        #[arg(long)]
-        mode: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum TunnelAdminCommand {
-    /// List tunnels
-    List {
-        #[arg(long)]
-        org: Option<String>,
-        #[arg(long)]
-        active_only: bool,
-    },
-    /// Create a public tunnel for an endpoint
-    Create {
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        local_port: i32,
-        #[arg(long, default_value = "https")]
-        protocol: String,
-        #[arg(long)]
-        subdomain: String,
-        #[arg(long)]
-        edge: Option<Uuid>,
-        #[arg(long)]
-        basic_auth_user: Option<String>,
-        #[arg(long, default_value = "warp.local")]
-        domain: String,
-    },
-    /// Delete a tunnel by UUID
-    Delete { id: Uuid },
-    /// Add a path or port routing rule to a tunnel
-    RuleAdd {
-        #[arg(long)]
-        tunnel: Uuid,
-        #[arg(long)]
-        kind: String,
-        #[arg(long = "match")]
-        match_pattern: String,
-        #[arg(long)]
-        target_port: i32,
-        #[arg(long, default_value_t = false)]
-        strip_prefix: bool,
-    },
-    /// Delete a tunnel routing rule by UUID
-    RuleDelete { id: Uuid },
 }
 
 #[derive(Subcommand, Debug)]
@@ -425,35 +145,6 @@ pub enum TokenAdminCommand {
     },
     /// Revoke a token by jti (upserts a tombstone even for externally minted jtis)
     Revoke { jti: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum EnrollTokenAdminCommand {
-    /// List enrollment tokens
-    List {
-        #[arg(long)]
-        network: Option<Uuid>,
-    },
-    /// Create a single-use device enrollment token
-    Create {
-        #[arg(long)]
-        network: Uuid,
-        #[arg(long, default_value_t = 60)]
-        ttl_minutes: i64,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-    },
-    /// Revoke an enrollment token by hash prefix or full hash
-    Revoke { token_hash: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AuditAdminCommand {
-    /// Verify the HMAC hash chain for an organization
-    Verify {
-        #[arg(long)]
-        org: String,
-    },
 }
 
 #[derive(Debug, Serialize)]
@@ -510,7 +201,7 @@ pub struct NetworkSummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct NetworkRow {
+pub(crate) struct NetworkRow {
     id: String,
     organization_id: String,
     name: String,
@@ -522,7 +213,7 @@ struct NetworkRow {
 }
 
 impl NetworkRow {
-    fn into_summary(self) -> Result<NetworkSummary> {
+    pub(crate) fn into_summary(self) -> Result<NetworkSummary> {
         Ok(NetworkSummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -553,7 +244,7 @@ pub struct EdgeSummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct EdgeRow {
+pub(crate) struct EdgeRow {
     id: String,
     organization_id: String,
     name: String,
@@ -569,7 +260,7 @@ struct EdgeRow {
 }
 
 impl EdgeRow {
-    fn into_summary(self) -> Result<EdgeSummary> {
+    pub(crate) fn into_summary(self) -> Result<EdgeSummary> {
         Ok(EdgeSummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -602,7 +293,7 @@ pub struct RelaySummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct RelayRow {
+pub(crate) struct RelayRow {
     id: String,
     organization_id: Option<String>,
     name: String,
@@ -616,7 +307,7 @@ struct RelayRow {
 }
 
 impl RelayRow {
-    fn into_summary(self) -> Result<RelaySummary> {
+    pub(crate) fn into_summary(self) -> Result<RelaySummary> {
         Ok(RelaySummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -711,7 +402,7 @@ pub struct TunnelSummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct TunnelRow {
+pub(crate) struct TunnelRow {
     id: String,
     organization_id: String,
     network_id: String,
@@ -729,7 +420,7 @@ struct TunnelRow {
 }
 
 impl TunnelRow {
-    fn into_summary(self) -> Result<TunnelSummary> {
+    pub(crate) fn into_summary(self) -> Result<TunnelSummary> {
         Ok(TunnelSummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -824,171 +515,122 @@ pub struct IssuedToken {
     pub expires_at: String,
 }
 
-pub async fn run(args: AdminArgs) -> Result<()> {
-    let json = args.json;
-    let server_config_path = args.config.clone();
-    if matches!(args.command, AdminCommand::GenKey) {
-        let keys = generate_keys();
-        if json {
-            println!("{}", serde_json::to_string_pretty(&keys)?);
-        } else {
-            println!("WARP_POLICY_KEY={}", keys.policy_key_base64);
-            println!("WARP_POLICY_PUBKEY={}", keys.policy_pubkey_hex);
-            println!("WARP_SERVICE_SECRET={}", keys.service_secret_hex);
-            println!("WARP_AUDIT_HMAC_KEY={}", keys.audit_hmac_key_hex);
-        }
-        return Ok(());
-    }
-    if let AdminCommand::Token {
-        command: TokenAdminCommand::Keygen { alg, out },
-    } = args.command
-    {
-        return run_token_keygen(&alg, out.as_deref(), json);
-    }
-
-    let database_url = args
-        .database_url
-        .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string());
-    let pool = connect_url(&database_url)
-        .await
-        .context("connect to SQLite")?;
-
+pub async fn run(args: AdminArgs, global: &GlobalArgs) -> Result<()> {
+    let server_config_path = args.server_config.clone().or_else(|| global.config.clone());
     match args.command {
-        AdminCommand::GenKey => unreachable!(),
-        AdminCommand::Db {
-            command: DbCommand::Migrate,
-        } => {
-            let out = run_migrations(&pool).await?;
-            print_output(json, &out, || {
-                println!(
-                    "migrations complete: {} applied, {} skipped ({} total)",
-                    out.applied.len(),
-                    out.skipped.len(),
-                    out.total
+        AdminCommand::GenKey { alg, out } => {
+            if let Some(a) = alg {
+                return run_token_keygen(&a, out.as_deref(), global);
+            }
+            let keys = generate_keys();
+            emit_output(global, &keys, |fmt| {
+                print_kv(
+                    &[
+                        ("WARP_POLICY_KEY", keys.policy_key_base64.clone()),
+                        ("WARP_POLICY_PUBKEY", keys.policy_pubkey_hex.clone()),
+                        ("WARP_SERVICE_SECRET", keys.service_secret_hex.clone()),
+                        ("WARP_AUDIT_HMAC_KEY", keys.audit_hmac_key_hex.clone()),
+                    ],
+                    fmt,
                 );
             })?;
+            return Ok(());
         }
-        AdminCommand::Stats => {
-            let stats = query_stats(&pool).await?;
-            print_output(json, &stats, || {
-                println!("organizations: {}", stats.organizations);
-                println!("networks:      {}", stats.networks);
-                println!(
-                    "devices:       {} ({} online)",
-                    stats.devices_total, stats.devices_online
-                );
-                println!(
-                    "edges:         {} ({} healthy)",
-                    stats.edges_total, stats.edges_healthy
-                );
-                println!(
-                    "relays:        {} ({} healthy)",
-                    stats.relays_total, stats.relays_healthy
-                );
-                println!(
-                    "tunnels:       {} ({} active)",
-                    stats.tunnels_total, stats.tunnels_active
-                );
-                println!("tokens active: {}", stats.enrollment_tokens_active);
-                println!("policies:      {}", stats.policies);
+        AdminCommand::CheckConfig { file } => {
+            let path = file
+                .or(server_config_path)
+                .ok_or_else(|| anyhow::anyhow!("config path required; pass --config <path>"))?;
+            let _ = ServerFileConfig::load(&path)?;
+            let out = serde_json::json!({ "ok": true, "config": path.display().to_string() });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Config", format!("ok ({})", path.display()))], fmt);
             })?;
+            return Ok(());
         }
-        AdminCommand::Snapshot => {
-            let mut devices = list_devices(&pool, None).await?;
-            extended::enrich_devices(&pool, &mut devices).await?;
-            let snapshot = ControlSnapshot {
-                stats: query_stats(&pool).await?,
-                organizations: list_orgs(&pool).await?,
-                networks: list_networks(&pool, None).await?,
-                edges: list_edges(&pool, None).await?,
-                relays: list_relays(&pool, None).await?,
-                devices,
-                tunnels: list_tunnels(&pool, None, false).await?,
-                tunnel_rules: extended::list_tunnel_rules(&pool).await?,
-                serves: extended::list_serves(&pool).await?,
-                subnet_routes: extended::list_subnet_routes(&pool).await?,
-                hostname_routes: extended::list_hostname_routes(&pool).await?,
-                domains: extended::list_domains(&pool).await?,
-                internal_cas: extended::list_internal_cas(&pool).await?,
-                ssh_sessions: extended::list_ssh_sessions(&pool).await?,
-                ssh_policies: extended::list_ssh_policies(&pool).await?,
-                transfers: extended::list_transfers(&pool).await?,
-                tags: extended::list_tags(&pool).await?,
-                node_groups: extended::list_node_groups(&pool).await?,
-                posture_definitions: extended::list_posture_definitions(&pool).await?,
-                posture_evaluations: extended::list_posture_evaluations(&pool).await?,
-                users: extended::list_users(&pool).await?,
-                roles: extended::list_roles(&pool).await?,
-                api_keys: extended::list_api_keys(&pool).await?,
-                audit_logs: extended::list_audit_logs(&pool).await?,
-                enrollment_tokens: list_tokens(&pool, None).await?,
-                policies: extended::list_policies(&pool).await?,
-                ops: extended::query_ops_summary(&pool).await?,
-            };
-            println!("{}", serde_json::to_string_pretty(&snapshot)?);
-        }
-        AdminCommand::Org { command } => run_org(&pool, command, json).await?,
-        AdminCommand::Network { command } => run_network(&pool, command, json).await?,
-        AdminCommand::Edge { command } => run_edge(&pool, command, json).await?,
-        AdminCommand::Relay { command } => run_relay(&pool, command, json).await?,
-        AdminCommand::Device { command } => run_device(&pool, command, json).await?,
-        AdminCommand::Tunnel { command } => run_tunnel(&pool, command, json).await?,
-        AdminCommand::Route { command } => extended::run_route(&pool, command, json).await?,
-        AdminCommand::Serve { command } => extended::run_serve(&pool, command, json).await?,
-        AdminCommand::Ssh { command } => extended::run_ssh(&pool, command, json).await?,
-        AdminCommand::Transfer { command } => extended::run_transfer(&pool, command, json).await?,
-        AdminCommand::Domain { command } => extended::run_domain(&pool, command, json).await?,
-        AdminCommand::Ca { command } => extended::run_ca(&pool, command, json).await?,
-        AdminCommand::Policy { command } => extended::run_policy(&pool, command, json).await?,
-        AdminCommand::Posture { command } => extended::run_posture(&pool, command, json).await?,
-        AdminCommand::Tag { command } => extended::run_tag(&pool, command, json).await?,
-        AdminCommand::Group { command } => extended::run_group(&pool, command, json).await?,
-        AdminCommand::User { command } => extended::run_user(&pool, command, json).await?,
-        AdminCommand::Role { command } => extended::run_role(&pool, command, json).await?,
-        AdminCommand::ApiKey { command } => extended::run_api_key(&pool, command, json).await?,
-        AdminCommand::Token { command } => {
-            run_auth_token(&pool, command, server_config_path.as_deref(), json).await?
-        }
-        AdminCommand::EnrollToken { command } => run_enroll_token(&pool, command, json).await?,
-        AdminCommand::Audit {
-            command: AuditAdminCommand::Verify { org },
+        AdminCommand::Token {
+            command: TokenAdminCommand::Keygen { alg, out },
         } => {
-            let hmac_key = std::env::var("WARP_AUDIT_HMAC_KEY")
-                .context("WARP_AUDIT_HMAC_KEY is required for audit verify")?;
-            if hmac_key.len() < 32 {
-                bail!("WARP_AUDIT_HMAC_KEY must be at least 32 characters");
-            }
-            let report =
-                crate::server::audit::verify_org_chain(&pool, hmac_key.as_bytes(), &org).await?;
-            let ok = report.error.is_none();
-            if json {
-                let payload = serde_json::json!({
-                    "org": org,
-                    "ok": ok,
-                    "events_verified": report.events_verified,
-                    "first_sequence": report.first_sequence,
-                    "last_sequence": report.last_sequence,
-                    "broken_at": report.broken_at,
-                    "error": report.error,
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else if let Some(err) = &report.error {
-                eprintln!(
-                    "Organization {org}: chain broken at {:?}: {err} ({} verified)",
-                    report.broken_at, report.events_verified
-                );
-            } else {
-                println!(
-                    "Organization {org}: {} events verified",
-                    report.events_verified
-                );
-            }
-            if !ok {
-                bail!("audit chain verification failed for organization {org}");
+            return run_token_keygen(&alg, out.as_deref(), global);
+        }
+        other => {
+            let database_url = args
+                .database_url
+                .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string());
+            let pool = connect_url(&database_url)
+                .await
+                .context("connect to SQLite")?;
+            match other {
+                AdminCommand::Db {
+                    command: DbCommand::Migrate,
+                } => {
+                    let out = run_migrations(&pool).await?;
+                    emit_output(global, &out, |fmt| {
+                        print_kv(
+                            &[
+                                ("Applied", out.applied.len().to_string()),
+                                ("Skipped", out.skipped.len().to_string()),
+                                ("Total", out.total.to_string()),
+                            ],
+                            fmt,
+                        );
+                    })?;
+                }
+                AdminCommand::Ca { command } => {
+                    let out = extended::rotate_internal_ca(&pool, &command).await?;
+                    emit_output(global, &out, |fmt| {
+                        print_kv(
+                            &[
+                                ("CA ID", out.id.to_string()),
+                                ("Common Name", out.common_name.clone()),
+                                ("Fingerprint", out.fingerprint.clone()),
+                                ("Not After", out.not_after.clone()),
+                            ],
+                            fmt,
+                        );
+                    })?;
+                }
+                AdminCommand::Token { command } => {
+                    run_auth_token(&pool, command, server_config_path.as_deref(), global).await?
+                }
+                AdminCommand::GenKey { .. } | AdminCommand::CheckConfig { .. } => unreachable!(),
             }
         }
     }
     Ok(())
+}
+
+pub(crate) async fn build_snapshot(pool: &SqlitePool) -> Result<ControlSnapshot> {
+    let mut devices = list_devices(pool, None).await?;
+    extended::enrich_devices(pool, &mut devices).await?;
+    Ok(ControlSnapshot {
+        stats: query_stats(pool).await?,
+        organizations: list_orgs(pool).await?,
+        networks: list_networks(pool, None).await?,
+        edges: list_edges(pool, None).await?,
+        relays: list_relays(pool, None).await?,
+        devices,
+        tunnels: list_tunnels(pool, None, false).await?,
+        tunnel_rules: extended::list_tunnel_rules(pool).await?,
+        serves: extended::list_serves(pool).await?,
+        subnet_routes: extended::list_subnet_routes(pool).await?,
+        hostname_routes: extended::list_hostname_routes(pool).await?,
+        domains: extended::list_domains(pool).await?,
+        internal_cas: extended::list_internal_cas(pool).await?,
+        ssh_sessions: extended::list_ssh_sessions(pool).await?,
+        ssh_policies: extended::list_ssh_policies(pool).await?,
+        transfers: extended::list_transfers(pool).await?,
+        tags: extended::list_tags(pool).await?,
+        node_groups: extended::list_node_groups(pool).await?,
+        posture_definitions: extended::list_posture_definitions(pool).await?,
+        posture_evaluations: extended::list_posture_evaluations(pool).await?,
+        users: extended::list_users(pool).await?,
+        roles: extended::list_roles(pool).await?,
+        api_keys: extended::list_api_keys(pool).await?,
+        audit_logs: extended::list_audit_logs(pool).await?,
+        enrollment_tokens: list_tokens(pool, None).await?,
+        policies: extended::list_policies(pool).await?,
+        ops: extended::query_ops_summary(pool).await?,
+    })
 }
 
 pub fn generate_keys() -> GenKeyOutput {
@@ -1009,7 +651,7 @@ pub fn generate_keys() -> GenKeyOutput {
     }
 }
 
-fn generate_secret_token(prefix: &str) -> String {
+pub(crate) fn generate_secret_token(prefix: &str) -> String {
     let mut bytes = [0u8; 24];
     rand::rng().fill(&mut bytes);
     format!(
@@ -1018,15 +660,15 @@ fn generate_secret_token(prefix: &str) -> String {
     )
 }
 
-fn parse_uuid(raw: &str) -> Result<Uuid> {
+pub(crate) fn parse_uuid(raw: &str) -> Result<Uuid> {
     Uuid::parse_str(raw).with_context(|| format!("invalid uuid in database: {raw}"))
 }
 
-fn parse_opt_uuid(raw: Option<String>) -> Result<Option<Uuid>> {
+pub(crate) fn parse_opt_uuid(raw: Option<String>) -> Result<Option<Uuid>> {
     raw.map(|s| parse_uuid(&s)).transpose()
 }
 
-async fn ensure_system_user(pool: &SqlitePool) -> Result<()> {
+pub(crate) async fn ensure_system_user(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         r#"INSERT INTO "user" (id, name, email, email_verified, role)
            VALUES ($1, 'Warp System', 'system@warp.local', 1, 'admin')
@@ -1039,7 +681,7 @@ async fn ensure_system_user(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn resolve_org_id(pool: &SqlitePool, org: &str) -> Result<String> {
+pub(crate) async fn resolve_org_id(pool: &SqlitePool, org: &str) -> Result<String> {
     let found: Option<(String,)> = sqlx::query_as(
         "SELECT id FROM organization WHERE (id = $1 OR slug = $1) AND deleted_at IS NULL LIMIT 1",
     )
@@ -1096,7 +738,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<MigrateOutput> {
     })
 }
 
-async fn query_stats(pool: &SqlitePool) -> Result<ControlStats> {
+pub(crate) async fn query_stats(pool: &SqlitePool) -> Result<ControlStats> {
     let now = now_rfc3339();
     let organizations: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM organization WHERE deleted_at IS NULL")
@@ -1151,7 +793,7 @@ async fn query_stats(pool: &SqlitePool) -> Result<ControlStats> {
     })
 }
 
-async fn list_orgs(pool: &SqlitePool) -> Result<Vec<OrgSummary>> {
+pub(crate) async fn list_orgs(pool: &SqlitePool) -> Result<Vec<OrgSummary>> {
     Ok(sqlx::query_as(
         "SELECT id, name, slug, quick_enroll_enabled, snapshot_version, created_at \
          FROM organization WHERE deleted_at IS NULL ORDER BY created_at ASC",
@@ -1160,7 +802,10 @@ async fn list_orgs(pool: &SqlitePool) -> Result<Vec<OrgSummary>> {
     .await?)
 }
 
-async fn list_networks(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<NetworkSummary>> {
+pub(crate) async fn list_networks(
+    pool: &SqlitePool,
+    org_id: Option<&str>,
+) -> Result<Vec<NetworkSummary>> {
     let sql = if org_id.is_some() {
         "SELECT id, organization_id, name, cidr, mtu, default_action, version, created_at \
          FROM networks WHERE organization_id = $1 ORDER BY created_at ASC"
@@ -1179,7 +824,10 @@ async fn list_networks(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<Ne
         .collect()
 }
 
-async fn list_edges(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<EdgeSummary>> {
+pub(crate) async fn list_edges(
+    pool: &SqlitePool,
+    org_id: Option<&str>,
+) -> Result<Vec<EdgeSummary>> {
     let sql = if org_id.is_some() {
         "SELECT id, organization_id, name, kind, region, domain, public_ip, \
                 capacity_limit, active_tunnels, status, last_heartbeat_at, created_at \
@@ -1200,7 +848,10 @@ async fn list_edges(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<EdgeS
         .collect()
 }
 
-async fn list_relays(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<RelaySummary>> {
+pub(crate) async fn list_relays(
+    pool: &SqlitePool,
+    org_id: Option<&str>,
+) -> Result<Vec<RelaySummary>> {
     let sql = if org_id.is_some() {
         "SELECT id, organization_id, name, url, region, status, qad_enabled, access_mode, \
                 last_heartbeat_at, created_at \
@@ -1221,7 +872,10 @@ async fn list_relays(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<Rela
         .collect()
 }
 
-async fn list_devices(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<DeviceSummary>> {
+pub(crate) async fn list_devices(
+    pool: &SqlitePool,
+    org_id: Option<&str>,
+) -> Result<Vec<DeviceSummary>> {
     let sql = if org_id.is_some() {
         "SELECT d.endpoint_id, d.organization_id, d.name, d.type AS device_type, \
                 d.tenant_ipv6, d.public_ip, d.agent_connected, d.last_seen, \
@@ -1248,7 +902,7 @@ async fn list_devices(pool: &SqlitePool, org_id: Option<&str>) -> Result<Vec<Dev
         .collect()
 }
 
-async fn list_tunnels(
+pub(crate) async fn list_tunnels(
     pool: &SqlitePool,
     org_id: Option<&str>,
     active_only: bool,
@@ -1290,7 +944,7 @@ async fn list_tunnels(
         .collect()
 }
 
-async fn list_tokens(
+pub(crate) async fn list_tokens(
     pool: &SqlitePool,
     network_id: Option<Uuid>,
 ) -> Result<Vec<EnrollmentTokenSummary>> {
@@ -1312,194 +966,7 @@ async fn list_tokens(
         .collect()
 }
 
-async fn run_org(pool: &SqlitePool, command: OrgCommand, json: bool) -> Result<()> {
-    match command {
-        OrgCommand::List => {
-            let rows = list_orgs(pool).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    println!("{}\t{}\t{}", r.id, r.slug, r.name);
-                }
-            })?;
-        }
-        OrgCommand::Create {
-            name,
-            slug,
-            id,
-            quick_enroll,
-        } => {
-            let org_id = id.unwrap_or_else(|| Uuid::now_v7().to_string());
-            let row: OrgSummary = sqlx::query_as(
-                "INSERT INTO organization (id, name, slug, quick_enroll_enabled) \
-                 VALUES ($1, $2, $3, $4) \
-                 RETURNING id, name, slug, quick_enroll_enabled, snapshot_version, created_at",
-            )
-            .bind(&org_id)
-            .bind(&name)
-            .bind(&slug)
-            .bind(quick_enroll)
-            .fetch_one(pool)
-            .await?;
-            print_output(json, &row, || {
-                println!("created organization {} ({})", row.slug, row.id);
-            })?;
-        }
-        OrgCommand::Delete { org } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            sqlx::query("DELETE FROM organization WHERE id = $1")
-                .bind(&org_id)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": org_id });
-            print_output(json, &out, || println!("deleted organization {org_id}"))?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_network(pool: &SqlitePool, command: NetworkCommand, json: bool) -> Result<()> {
-    match command {
-        NetworkCommand::List { org } => {
-            let org_id = match org {
-                Some(ref o) => Some(resolve_org_id(pool, o).await?),
-                None => None,
-            };
-            let rows = list_networks(pool, org_id.as_deref()).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    println!("{}\t{}\t{}\t{}", r.id, r.name, r.cidr, r.default_action);
-                }
-            })?;
-        }
-        NetworkCommand::Create {
-            org,
-            name,
-            cidr,
-            mtu,
-            default_action,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let id = Uuid::now_v7().to_string();
-            let row: NetworkRow = sqlx::query_as(
-                "INSERT INTO networks (id, organization_id, name, cidr, mtu, default_action) \
-                 VALUES ($1, $2, $3, $4, $5, $6) \
-                 RETURNING id, organization_id, name, cidr, mtu, default_action, version, created_at",
-            )
-            .bind(&id)
-            .bind(&org_id)
-            .bind(&name)
-            .bind(&cidr)
-            .bind(mtu)
-            .bind(&default_action)
-            .fetch_one(pool)
-            .await?;
-            let row = row.into_summary()?;
-            print_output(json, &row, || {
-                println!("created network {} ({}) {}", row.name, row.id, row.cidr);
-            })?;
-        }
-        NetworkCommand::Delete { id } => {
-            sqlx::query("DELETE FROM networks WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted network {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_edge(pool: &SqlitePool, command: EdgeAdminCommand, json: bool) -> Result<()> {
-    match command {
-        EdgeAdminCommand::List { org } => {
-            let org_id = match org {
-                Some(ref o) => Some(resolve_org_id(pool, o).await?),
-                None => None,
-            };
-            let rows = list_edges(pool, org_id.as_deref()).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}/{}",
-                        r.id, r.name, r.domain, r.status, r.active_tunnels, r.capacity_limit
-                    );
-                }
-            })?;
-        }
-        EdgeAdminCommand::Create {
-            org,
-            name,
-            domain,
-            region,
-            capacity_limit,
-            token_ttl_minutes,
-        } => {
-            ensure_system_user(pool).await?;
-            let org_id = resolve_org_id(pool, &org).await?;
-            let id = Uuid::now_v7().to_string();
-            let edge: EdgeRow = sqlx::query_as(
-                "INSERT INTO edges (id, organization_id, name, kind, region, domain, capacity_limit) \
-                 VALUES ($1, $2, $3, 'self_hosted', $4, $5, $6) \
-                 RETURNING id, organization_id, name, kind, region, domain, public_ip, \
-                           capacity_limit, active_tunnels, status, last_heartbeat_at, created_at",
-            )
-            .bind(&id)
-            .bind(&org_id)
-            .bind(&name)
-            .bind(&region)
-            .bind(&domain)
-            .bind(capacity_limit)
-            .fetch_one(pool)
-            .await?;
-            let edge = edge.into_summary()?;
-
-            let token = issue_edge_token(pool, &org_id, edge.id, token_ttl_minutes).await?;
-            let out = serde_json::json!({
-                "edge": edge,
-                "registration_token": token.token,
-                "token_hash": token.token_hash,
-                "expires_at": token.expires_at,
-            });
-            print_output(json, &out, || {
-                println!(
-                    "created edge {} ({}) domain={}",
-                    edge.name, edge.id, edge.domain
-                );
-                println!("registration_token={}", token.token);
-            })?;
-        }
-        EdgeAdminCommand::Token {
-            edge_id,
-            ttl_minutes,
-        } => {
-            ensure_system_user(pool).await?;
-            let (org_id,): (String,) =
-                sqlx::query_as("SELECT organization_id FROM edges WHERE id = $1")
-                    .bind(edge_id.to_string())
-                    .fetch_one(pool)
-                    .await
-                    .context("edge not found")?;
-            let token = issue_edge_token(pool, &org_id, edge_id, ttl_minutes).await?;
-            print_output(json, &token, || {
-                println!("edge_id={}", token.id);
-                println!("registration_token={}", token.token);
-                println!("expires_at={}", token.expires_at);
-            })?;
-        }
-        EdgeAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM edges WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted edge {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-async fn issue_edge_token(
+pub(crate) async fn issue_edge_token(
     pool: &SqlitePool,
     org_id: &str,
     edge_id: Uuid,
@@ -1527,95 +994,7 @@ async fn issue_edge_token(
     })
 }
 
-async fn run_relay(pool: &SqlitePool, command: RelayAdminCommand, json: bool) -> Result<()> {
-    match command {
-        RelayAdminCommand::List { org } => {
-            let org_id = match org {
-                Some(ref o) => Some(resolve_org_id(pool, o).await?),
-                None => None,
-            };
-            let rows = list_relays(pool, org_id.as_deref()).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    println!("{}\t{}\t{}\t{}", r.id, r.name, r.url, r.status);
-                }
-            })?;
-        }
-        RelayAdminCommand::Create {
-            org,
-            name,
-            url,
-            region,
-            token_ttl_minutes,
-        } => {
-            ensure_system_user(pool).await?;
-            let org_id = match org {
-                Some(ref o) => Some(resolve_org_id(pool, o).await?),
-                None => None,
-            };
-            let id = Uuid::now_v7().to_string();
-            let relay: RelayRow = sqlx::query_as(
-                "INSERT INTO relays (id, organization_id, name, url, region) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 RETURNING id, organization_id, name, url, region, status, qad_enabled, access_mode, \
-                           last_heartbeat_at, created_at",
-            )
-            .bind(&id)
-            .bind(org_id.as_deref())
-            .bind(&name)
-            .bind(&url)
-            .bind(&region)
-            .fetch_one(pool)
-            .await?;
-            let relay = relay.into_summary()?;
-
-            let token =
-                issue_relay_token(pool, org_id.as_deref(), relay.id, token_ttl_minutes).await?;
-            let out = serde_json::json!({
-                "relay": relay,
-                "registration_token": token.token,
-                "token_hash": token.token_hash,
-                "expires_at": token.expires_at,
-            });
-            print_output(json, &out, || {
-                println!(
-                    "created relay {} ({}) url={}",
-                    relay.name, relay.id, relay.url
-                );
-                println!("registration_token={}", token.token);
-            })?;
-        }
-        RelayAdminCommand::Token {
-            relay_id,
-            ttl_minutes,
-        } => {
-            ensure_system_user(pool).await?;
-            let (org_id,): (Option<String>,) =
-                sqlx::query_as("SELECT organization_id FROM relays WHERE id = $1")
-                    .bind(relay_id.to_string())
-                    .fetch_one(pool)
-                    .await
-                    .context("relay not found")?;
-            let token = issue_relay_token(pool, org_id.as_deref(), relay_id, ttl_minutes).await?;
-            print_output(json, &token, || {
-                println!("relay_id={}", token.id);
-                println!("registration_token={}", token.token);
-                println!("expires_at={}", token.expires_at);
-            })?;
-        }
-        RelayAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM relays WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted relay {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-async fn issue_relay_token(
+pub(crate) async fn issue_relay_token(
     pool: &SqlitePool,
     org_id: Option<&str>,
     relay_id: Uuid,
@@ -1643,170 +1022,6 @@ async fn issue_relay_token(
     })
 }
 
-async fn run_device(pool: &SqlitePool, command: DeviceAdminCommand, json: bool) -> Result<()> {
-    match command {
-        DeviceAdminCommand::List { org } => {
-            let org_id = match org {
-                Some(ref o) => Some(resolve_org_id(pool, o).await?),
-                None => None,
-            };
-            let mut rows = list_devices(pool, org_id.as_deref()).await?;
-            extended::enrich_devices(pool, &mut rows).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        &r.endpoint_id[..r.endpoint_id.len().min(12)],
-                        r.name,
-                        r.assigned_ip.as_deref().unwrap_or("-"),
-                        if r.agent_connected {
-                            "online"
-                        } else {
-                            "offline"
-                        },
-                        r.membership_status.as_deref().unwrap_or("-"),
-                    );
-                }
-            })?;
-        }
-        DeviceAdminCommand::Approve { endpoint_id } => {
-            let res = sqlx::query(
-                "UPDATE network_memberships SET status = 'active' \
-                 WHERE endpoint_id = $1 AND status <> 'active'",
-            )
-            .bind(&endpoint_id)
-            .execute(pool)
-            .await?;
-            let out = serde_json::json!({
-                "endpoint_id": endpoint_id,
-                "status": "active",
-                "updated": res.rows_affected(),
-            });
-            print_output(json, &out, || println!("approved {endpoint_id}"))?;
-        }
-        DeviceAdminCommand::Suspend { endpoint_id } => {
-            let res = sqlx::query(
-                "UPDATE network_memberships SET status = 'suspended' WHERE endpoint_id = $1",
-            )
-            .bind(&endpoint_id)
-            .execute(pool)
-            .await?;
-            let out = serde_json::json!({
-                "endpoint_id": endpoint_id,
-                "status": "suspended",
-                "updated": res.rows_affected(),
-            });
-            print_output(json, &out, || println!("suspended {endpoint_id}"))?;
-        }
-        DeviceAdminCommand::Delete { endpoint_id } => {
-            sqlx::query("DELETE FROM devices WHERE endpoint_id = $1")
-                .bind(&endpoint_id)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": endpoint_id });
-            print_output(json, &out, || println!("deleted device {endpoint_id}"))?;
-        }
-        DeviceAdminCommand::TagAdd { endpoint_id, tag } => {
-            extended::run_device_tag_add(pool, endpoint_id, tag, json).await?;
-        }
-        DeviceAdminCommand::TagRemove { endpoint_id, tag } => {
-            extended::run_device_tag_remove(pool, endpoint_id, tag, json).await?;
-        }
-        DeviceAdminCommand::LabelSet {
-            endpoint_id,
-            key,
-            value,
-        } => {
-            extended::run_device_label_set(pool, endpoint_id, key, value, json).await?;
-        }
-        DeviceAdminCommand::LabelDelete { endpoint_id, key } => {
-            extended::run_device_label_delete(pool, endpoint_id, key, json).await?;
-        }
-        DeviceAdminCommand::ExitNode {
-            endpoint_id,
-            enabled,
-        } => {
-            extended::run_device_exit_node(pool, endpoint_id, enabled, json).await?;
-        }
-        DeviceAdminCommand::SendConsent { endpoint_id, mode } => {
-            extended::run_device_send_consent(pool, endpoint_id, mode, json).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_tunnel(pool: &SqlitePool, command: TunnelAdminCommand, json: bool) -> Result<()> {
-    match command {
-        TunnelAdminCommand::List { org, active_only } => {
-            let org_id = match org {
-                Some(ref o) => Some(resolve_org_id(pool, o).await?),
-                None => None,
-            };
-            let rows = list_tunnels(pool, org_id.as_deref(), active_only).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    println!(
-                        "{}\t{}\t:{}\t{}\t{}",
-                        r.id, r.public_hostname, r.local_port, r.protocol, r.status
-                    );
-                }
-            })?;
-        }
-        TunnelAdminCommand::Create {
-            endpoint,
-            local_port,
-            protocol,
-            subdomain,
-            edge,
-            basic_auth_user,
-            domain,
-        } => {
-            extended::run_tunnel_create(
-                pool,
-                endpoint,
-                local_port,
-                protocol,
-                subdomain,
-                edge,
-                basic_auth_user,
-                domain,
-                json,
-            )
-            .await?;
-        }
-        TunnelAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM tunnels WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted tunnel {id}"))?;
-        }
-        TunnelAdminCommand::RuleAdd {
-            tunnel,
-            kind,
-            match_pattern,
-            target_port,
-            strip_prefix,
-        } => {
-            extended::run_tunnel_rule_add(
-                pool,
-                tunnel,
-                kind,
-                match_pattern,
-                target_port,
-                strip_prefix,
-                json,
-            )
-            .await?;
-        }
-        TunnelAdminCommand::RuleDelete { id } => {
-            extended::run_tunnel_rule_delete(pool, id, json).await?;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct AuthTokenRow {
     pub jti: String,
@@ -1817,7 +1032,7 @@ pub struct AuthTokenRow {
     pub created_at: i64,
 }
 
-fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, json: bool) -> Result<()> {
+fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, global: &GlobalArgs) -> Result<()> {
     match alg.to_ascii_lowercase().as_str() {
         "hs512" => {
             let secret = generate_hs512_key_b64();
@@ -1830,15 +1045,23 @@ fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, json: bool) -> Res
                     "alg": "HS512",
                     "out": path.display().to_string(),
                 });
-                print_output(json, &payload, || {
-                    println!("wrote HS512 key to {}", path.display());
+                emit_output(global, &payload, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", "HS512".into()),
+                            ("File", path.display().to_string()),
+                        ],
+                        fmt,
+                    );
                 })?;
             } else {
                 let payload = serde_json::json!({
                     "alg": "HS512",
                     "secret": secret,
                 });
-                print_output(json, &payload, || println!("{secret}"))?;
+                emit_output(global, &payload, |fmt| {
+                    print_kv(&[("Alg", "HS512".into()), ("Secret", secret.clone())], fmt);
+                })?;
             }
             Ok(())
         }
@@ -1857,9 +1080,15 @@ fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, json: bool) -> Res
                     "secret_file": path.display().to_string(),
                     "pubkey_file": pub_path.display().to_string(),
                 });
-                print_output(json, &payload, || {
-                    println!("wrote ML-DSA-65 secret to {}", path.display());
-                    println!("wrote ML-DSA-65 pubkey to {}", pub_path.display());
+                emit_output(global, &payload, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", "ML-DSA-65".into()),
+                            ("Secret File", path.display().to_string()),
+                            ("Pubkey File", pub_path.display().to_string()),
+                        ],
+                        fmt,
+                    );
                 })?;
             } else {
                 let payload = serde_json::json!({
@@ -1867,9 +1096,15 @@ fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, json: bool) -> Res
                     "secret": seed_b64,
                     "pubkey": pubkey_b64,
                 });
-                print_output(json, &payload, || {
-                    println!("secret={seed_b64}");
-                    println!("pubkey={pubkey_b64}");
+                emit_output(global, &payload, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", "ML-DSA-65".into()),
+                            ("Secret", seed_b64.clone()),
+                            ("Pubkey", pubkey_b64.clone()),
+                        ],
+                        fmt,
+                    );
                 })?;
             }
             Ok(())
@@ -1878,7 +1113,7 @@ fn run_token_keygen(alg: &str, out: Option<&std::path::Path>, json: bool) -> Res
     }
 }
 
-fn parse_ttl_secs(raw: &str) -> Result<i64> {
+pub(crate) fn parse_ttl_secs(raw: &str) -> Result<i64> {
     let trimmed = raw.trim();
     if let Some(v) = trimmed.strip_suffix('d') {
         return v
@@ -1907,7 +1142,7 @@ fn parse_ttl_secs(raw: &str) -> Result<i64> {
     trimmed.parse::<i64>().context("invalid ttl seconds")
 }
 
-fn parse_resource_grant(spec: &str) -> Result<(String, ReadWriteAdmin)> {
+pub fn parse_resource_grant(spec: &str) -> Result<(String, ReadWriteAdmin)> {
     let (pattern, perms_str) = match spec.split_once(':') {
         Some((pat, p)) => (pat.trim(), p.trim()),
         None => (spec.trim(), "read"),
@@ -1940,7 +1175,7 @@ async fn run_auth_token(
     pool: &SqlitePool,
     command: TokenAdminCommand,
     config_path: Option<&std::path::Path>,
-    json: bool,
+    global: &GlobalArgs,
 ) -> Result<()> {
     match command {
         TokenAdminCommand::Keygen { .. } => unreachable!(),
@@ -2094,8 +1329,17 @@ async fn run_auth_token(
                 "alg": sign_alg.as_str(),
                 "expires_at": claims.exp,
             });
-            print_output(json, &out, || {
-                println!("{token}");
+            emit_output(global, &out, |fmt| {
+                print_kv(
+                    &[
+                        ("Token", token.clone()),
+                        ("JTI", claims.jti.clone()),
+                        ("Subject", sub.clone()),
+                        ("Alg", sign_alg.as_str().into()),
+                        ("Expires", claims.exp.to_string()),
+                    ],
+                    fmt,
+                );
             })?;
         }
         TokenAdminCommand::List { subject } => {
@@ -2118,14 +1362,19 @@ async fn run_auth_token(
                     .await?
                 }
             };
-            print_output(json, &rows, || {
+            emit_output(global, &rows, |fmt| {
+                let mut t = Table::new(&["JTI", "SUBJECT", "NAME", "EXPIRES", "STATUS"]);
                 for r in &rows {
                     let status = if r.revoked != 0 { "revoked" } else { "active" };
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        r.jti, r.subject, r.name, r.expires_at, status
-                    );
+                    t.row([
+                        r.jti.as_str(),
+                        r.subject.as_str(),
+                        r.name.as_str(),
+                        &r.expires_at.to_string(),
+                        status,
+                    ]);
                 }
+                t.print(fmt);
             })?;
         }
         TokenAdminCommand::Revoke { jti } => {
@@ -2140,103 +1389,17 @@ async fn run_auth_token(
             .execute(pool)
             .await?;
             let out = serde_json::json!({ "jti": jti, "revoked": true });
-            print_output(json, &out, || println!("revoked token {jti}"))?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_enroll_token(
-    pool: &SqlitePool,
-    command: EnrollTokenAdminCommand,
-    json: bool,
-) -> Result<()> {
-    match command {
-        EnrollTokenAdminCommand::List { network } => {
-            let rows = list_tokens(pool, network).await?;
-            print_output(json, &rows, || {
-                for r in &rows {
-                    let prefix = &r.token_hash[..r.token_hash.len().min(12)];
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        prefix,
-                        r.network_id,
-                        r.expires_at,
-                        r.used_at.as_deref().unwrap_or("unused"),
-                    );
-                }
-            })?;
-        }
-        EnrollTokenAdminCommand::Create {
-            network,
-            ttl_minutes,
-            tags,
-        } => {
-            ensure_system_user(pool).await?;
-            let (org_id,): (String,) =
-                sqlx::query_as("SELECT organization_id FROM networks WHERE id = $1")
-                    .bind(network.to_string())
-                    .fetch_one(pool)
-                    .await
-                    .context("network not found")?;
-            let raw = generate_secret_token("wt");
-            let token_hash = hash_token(&raw);
-            let expires_at = offset_rfc3339(ttl_minutes * 60);
-            let tags_json = serde_json::to_string(&tags)?;
-            sqlx::query(
-                "INSERT INTO enrollment_tokens (token_hash, organization_id, network_id, created_by, tags, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(&token_hash)
-            .bind(&org_id)
-            .bind(network.to_string())
-            .bind(SYSTEM_USER_ID)
-            .bind(&tags_json)
-            .bind(&expires_at)
-            .execute(pool)
-            .await?;
-
-            let out = serde_json::json!({
-                "token": raw,
-                "token_hash": token_hash,
-                "network_id": network,
-                "organization_id": org_id,
-                "tags": tags,
-                "expires_at": expires_at,
-            });
-            print_output(json, &out, || {
-                println!("enrollment_token={raw}");
-                println!("expires_at={expires_at}");
-            })?;
-        }
-        EnrollTokenAdminCommand::Revoke { token_hash } => {
-            validate_enroll_token_hash_prefix(&token_hash)?;
-            let normalized = token_hash.to_ascii_lowercase();
-            let res = sqlx::query("DELETE FROM enrollment_tokens WHERE token_hash LIKE $1")
-                .bind(format!("{normalized}%"))
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "revoked": res.rows_affected() });
-            print_output(json, &out, || {
-                println!("revoked {} token(s)", res.rows_affected())
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Revoked", jti.clone())], fmt);
             })?;
         }
     }
     Ok(())
 }
 
-fn validate_enroll_token_hash_prefix(token_hash: &str) -> Result<()> {
+pub(crate) fn validate_enroll_token_hash_prefix(token_hash: &str) -> Result<()> {
     if !(8..=64).contains(&token_hash.len()) || !token_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("token_hash must be 8..=64 ASCII hexadecimal characters");
-    }
-    Ok(())
-}
-
-fn print_output<T: Serialize, F: FnOnce()>(json: bool, value: &T, human: F) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(value)?);
-    } else {
-        human();
     }
     Ok(())
 }

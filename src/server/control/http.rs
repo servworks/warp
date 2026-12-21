@@ -172,6 +172,7 @@ pub fn public_router(state: SharedState) -> Router {
         ));
 
     standard
+        .merge(crate::server::control::admin_api::router())
         .merge(uploads)
         .with_state(state)
         .layer(TraceLayer::new_for_http())

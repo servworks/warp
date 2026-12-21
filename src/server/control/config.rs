@@ -18,7 +18,12 @@ pub const DEFAULT_DATABASE_URL: &str = "sqlite:///var/lib/warp/warp.db?mode=rwc"
 #[derive(ClapArgs, Debug, Clone)]
 pub struct Args {
     /// Optional TOML server config file supporting [auth.token] and [auth.proxy].
-    #[arg(long, env = "WARP_SERVER_CONFIG")]
+    #[arg(
+        id = "server_config",
+        long = "server-config",
+        env = "WARP_SERVER_CONFIG",
+        hide = true
+    )]
     pub config: Option<PathBuf>,
 
     #[arg(long, env = "WARP_BIND")]
@@ -230,11 +235,10 @@ impl S3StorageConfig {
             bail!("[storage.s3] region must not be empty");
         }
         let has_static = self.access_key_file.is_some() && self.secret_key_file.is_some();
-        let has_ephemeral = self
-            .credentials_url
-            .as_deref()
-            .is_some_and(|u| u.trim().starts_with("http://") || u.trim().starts_with("https://"))
-            && self.token_file.is_some();
+        let has_ephemeral =
+            self.credentials_url.as_deref().is_some_and(|u| {
+                u.trim().starts_with("http://") || u.trim().starts_with("https://")
+            }) && self.token_file.is_some();
         if self
             .credentials_url
             .as_deref()

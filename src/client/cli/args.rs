@@ -1,75 +1,65 @@
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 
 #[derive(Subcommand, Debug)]
-pub enum Command {
+pub enum NodeCommand {
+    /// Enroll this node with a Warp control plane
     Enroll(crate::client::cli::cmds_bootstrap::EnrollArgs),
+    /// Bring the local mesh data plane up
     Up,
+    /// Bring the local mesh data plane down
     Down,
-    #[command(subcommand)]
-    Service(ServiceCommand),
-    Reset(crate::client::cli::cmds_bootstrap::ResetArgs),
+    /// Show node, daemon, and peer status
     Status(crate::client::cli::cmds::StatusArgs),
+    /// Ping a mesh peer
     Ping(crate::client::cli::cmds::PingArgs),
-    #[command(subcommand)]
-    Dns(DnsCommand),
-    #[command(subcommand)]
-    Route(RouteCommand),
+    /// Inspect PeerDNS status
+    Dns(DnsArgs),
+    /// List or advertise mesh routes
+    Route {
+        #[command(subcommand)]
+        command: RouteCommand,
+    },
+    /// Run mesh diagnostics
     Diag(crate::client::cli::cmds::DiagArgs),
+    /// Run connectivity netcheck
     Netcheck(crate::client::cli::cmds::NetcheckArgs),
-    /// Share a local port over the private mesh
-    Share(crate::client::cli::cmds::ServeArgs),
-    /// Expose a local port publicly through a Warp edge
-    Tunnel(crate::client::cli::cmds::TunnelArgs),
-    Ssh(crate::client::cli::cmds_ssh::SshArgs),
-    SshKeyscan(crate::client::cli::cmds_ssh::SshKeyscanArgs),
-    SshProxy(crate::client::cli::cmds_ssh::SshProxyArgs),
-    Send(crate::client::cli::cmds_send::SendArgs),
-    Login(crate::client::cli::cmds_bootstrap::LoginArgs),
-    Logout(crate::client::cli::cmds_bootstrap::LogoutArgs),
-    /// Switch the default configured server profile
-    Use(crate::client::cli::cmds_bootstrap::UseArgs),
-    /// Show the currently authenticated identity on the active server
-    Whoami(crate::client::cli::cmds_bootstrap::WhoamiArgs),
-    /// Manage user OpenSSH keys for `warp login --ssh`
-    #[command(name = "ssh-key")]
-    SshKey(crate::client::cli::cmds_bootstrap::SshKeyArgs),
-    Validate(crate::client::cli::cmds::ValidateArgs),
+    /// Manage the local warp system service
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Reload the running agent configuration
     Reload(crate::client::cli::cmds::ReloadArgs),
+    /// Validate local agent configuration
+    Validate(crate::client::cli::cmds::ValidateArgs),
+    /// Reset local node state
+    Reset(crate::client::cli::cmds_bootstrap::ResetArgs),
+    /// Stream local daemon events
+    Events(crate::client::cli::cmds::EventsArgs),
+    /// Check for or apply daemon updates
+    Update(crate::client::cli::cmds::UpdateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DnsArgs {
     #[command(subcommand)]
-    Labels(crate::client::cli::cmds_device::LabelsCommand),
-    #[command(subcommand)]
-    Tag(crate::client::cli::cmds_device::TagCommand),
-    #[command(subcommand)]
-    Machine(crate::client::cli::cmds_device::MachineCommand),
-    #[command(subcommand)]
-    Posture(crate::client::cli::cmds_posture::PostureCommand),
-    Create(crate::client::cli::cmds_direct::CreateArgs),
-    Join(crate::client::cli::cmds_direct::JoinArgs),
-    Invite(crate::client::cli::cmds_direct::InviteArgs),
-    Requests(crate::client::cli::cmds_direct::RequestsArgs),
-    Accept(crate::client::cli::cmds_direct::AcceptArgs),
-    Deny(crate::client::cli::cmds_direct::DenyArgs),
-    Kick(crate::client::cli::cmds_direct::KickArgs),
-    Connect(crate::client::cli::cmds_direct::ConnectArgs),
-    #[command(subcommand)]
-    Firewall(crate::client::cli::cmds_direct::FirewallCommand),
-    #[command(subcommand)]
-    Policy(crate::client::cli::cmds_policy::PolicyCommand),
-    #[command(subcommand, name = "coordinator-policy")]
-    CoordinatorPolicy(crate::client::cli::cmds_direct::PolicyCommand),
-    KeepAlive(crate::client::cli::cmds_direct::KeepAliveArgs),
-    UpgradeToManaged(crate::client::cli::cmds_direct::UpgradeArgs),
-    Leave(crate::client::cli::cmds_direct::LeaveArgs),
+    pub command: Option<DnsCommand>,
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum DnsCommand {
+    /// Show PeerDNS status
     Status(crate::client::cli::cmds::DnsStatusArgs),
 }
 
 #[derive(Subcommand, Debug)]
 pub enum RouteCommand {
-    List(crate::client::cli::cmds::RouteListArgs),
+    /// List active subnet, hostname, and exit routes
+    #[command(alias = "list")]
+    Ls(crate::client::cli::cmds::RouteListArgs),
+    /// Advertise a subnet route
     Add(crate::client::cli::cmds::RouteAddArgs),
 }
 
@@ -81,6 +71,35 @@ pub enum ServiceCommand {
     Stop,
     Restart,
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MeshCommand {
+    /// Share a local port privately over the mesh
+    Share {
+        #[command(subcommand)]
+        command: crate::client::cli::cmds::ShareCommand,
+    },
+    /// Expose a local port publicly through a Warp edge
+    Tunnel {
+        #[command(subcommand)]
+        command: crate::client::cli::cmds::MeshTunnelCommand,
+    },
+    /// Mesh SSH client, sessions, recordings, and OpenSSH helpers
+    Ssh {
+        #[command(subcommand)]
+        command: crate::client::cli::cmds_ssh::MeshSshCommand,
+    },
+    /// Peer-to-peer file transfer over the mesh
+    Send {
+        #[command(subcommand)]
+        command: crate::client::cli::cmds_send::SendCommand,
+    },
+    /// Direct P2P mesh networking without a control plane
+    Direct {
+        #[command(subcommand)]
+        command: crate::client::cli::cmds_direct::DirectCommand,
+    },
 }
 
 pub fn init_logging(json_logs: bool) {

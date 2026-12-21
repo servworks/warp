@@ -785,7 +785,7 @@ async fn verify_admin_credentials(
     body: &bytes::Bytes,
     peer_ip: Option<std::net::IpAddr>,
 ) -> Result<Option<UserIdentity>, Box<Response>> {
-    if headers.contains_key("x-service-signature") {
+    if headers.contains_key(crate::server::control::service_auth::HDR_SIGNATURE) {
         state
             .service_auth
             .verify(method, path, headers, body)

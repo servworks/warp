@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use oath::s3::{ResolvedS3Credentials, S3Client as OathS3Client, S3Config as OathS3Config, sign_request};
+use oath::s3::{
+    ResolvedS3Credentials, S3Client as OathS3Client, S3Config as OathS3Config, sign_request,
+};
 use zeroize::Zeroizing;
 
 use crate::server::control::config::S3StorageConfig;

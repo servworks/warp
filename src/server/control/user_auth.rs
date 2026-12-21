@@ -61,6 +61,8 @@ pub struct UserIdentity {
     pub auth_method: AuthMethod,
     pub permissions: WarpAccess,
     pub token_exp: Option<u64>,
+    pub jti: Option<String>,
+    pub groups: Vec<String>,
 }
 
 impl UserIdentity {
@@ -248,6 +250,7 @@ struct CliWebScope {
     admin: bool,
     permissions: WarpAccess,
     max_exp: Option<u64>,
+    parent_jti: Option<String>,
 }
 
 pub struct UserAuthState {
@@ -431,12 +434,27 @@ pub async fn authenticate_user(
 
         check_jti_revocation(state, &claims).await?;
 
+        let groups = claims
+            .servworks
+            .extra
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let jti = (!claims.jti.is_empty()).then_some(claims.jti);
+
         return Ok(Some(UserIdentity {
             sub: claims.sub,
             admin: claims.servworks.admin,
             auth_method: AuthMethod::Jwt,
             permissions: claims.servworks.warp.unwrap_or_default(),
             token_exp: Some(claims.exp),
+            jti,
+            groups,
         }));
     }
 
@@ -449,6 +467,8 @@ pub async fn authenticate_user(
                     auth_method: AuthMethod::Proxy,
                     permissions: WarpAccess::default(),
                     token_exp: None,
+                    jti: None,
+                    groups: id.groups,
                 }));
             }
             Ok(None) => {}
@@ -478,7 +498,7 @@ pub async fn require_user(
     require_user_with_transport(state, headers, peer_ip, PeerTransport::Tcp).await
 }
 
-async fn require_user_with_transport(
+pub async fn require_user_with_transport(
     state: &AppState,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -529,7 +549,22 @@ async fn check_jti_revocation(
     }
 }
 
-async fn mint_user_token(
+pub async fn is_jti_revoked(pool: &SqlitePool, jti: &str) -> Result<bool, (StatusCode, String)> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT revoked FROM auth_tokens WHERE jti = $1")
+        .bind(jti)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(?e, "token revocation lookup failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error".to_string(),
+            )
+        })?;
+    Ok(matches!(row, Some((revoked,)) if revoked != 0))
+}
+
+pub async fn mint_user_token(
     state: &AppState,
     token_name: &str,
     sub: &str,
@@ -706,12 +741,15 @@ pub async fn whoami_handler(
     };
     (
         StatusCode::OK,
-        Json(WhoamiResponse {
-            sub: id.sub,
-            admin: id.admin,
-            auth_method: method.to_string(),
-            service: SERVICE_NAME.to_string(),
-        }),
+        Json(json!({
+            "sub": id.sub,
+            "admin": id.admin,
+            "jti": id.jti,
+            "exp": id.token_exp,
+            "groups": id.groups,
+            "auth_method": method,
+            "service": SERVICE_NAME,
+        })),
     )
         .into_response()
 }
@@ -765,6 +803,7 @@ pub async fn cli_login_handler(
         admin: id.admin,
         permissions: id.permissions,
         max_exp: id.token_exp,
+        parent_jti: id.jti,
     };
     let code = match state
         .user_auth
@@ -814,6 +853,16 @@ pub async fn cli_exchange_handler(
             return json_err(StatusCode::UNAUTHORIZED, "invalid or expired exchange code");
         }
     };
+
+    if let Some(ref pjti) = entry.scope.parent_jti {
+        match is_jti_revoked(&state.pool, pjti).await {
+            Ok(true) => {
+                return json_err(StatusCode::UNAUTHORIZED, "parent session has been revoked");
+            }
+            Ok(false) => {}
+            Err((code, msg)) => return json_err(code, msg),
+        }
+    }
 
     let now = unix_now();
     let ttl_secs = match entry.scope.max_exp {
@@ -1027,6 +1076,16 @@ pub async fn add_ssh_key_handler(
         );
     }
 
+    if let Some(ref req_perms) = req.permissions
+        && !caller.admin
+        && !caller.permissions.is_subset_of(false, req_perms)
+    {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "requested SSH key permissions exceed caller permissions",
+        );
+    }
+
     let effective_admin = caller.admin && req.admin.unwrap_or(false);
     let effective_perms = cap_permissions_to_caller(req.permissions, &caller);
     let perms_json = match serde_json::to_string(&effective_perms) {
@@ -1039,10 +1098,11 @@ pub async fn add_ssh_key_handler(
 
     let id = Uuid::now_v7().to_string();
     let now = Timestamp::now().as_second();
+    let expires_at = caller.token_exp.map(|e| e as i64);
     let res = sqlx::query(
         "INSERT INTO user_ssh_keys \
-         (id, subject, name, public_key, fingerprint, permissions_json, admin, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         (id, subject, name, public_key, fingerprint, permissions_json, admin, created_at, parent_jti, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(&caller.sub)
@@ -1052,6 +1112,8 @@ pub async fn add_ssh_key_handler(
     .bind(&perms_json)
     .bind(i64::from(effective_admin))
     .bind(now)
+    .bind(caller.jti.as_deref())
+    .bind(expires_at)
     .execute(&state.pool)
     .await;
 
@@ -1286,8 +1348,9 @@ pub async fn ssh_verify_handler(
         return json_err(StatusCode::UNAUTHORIZED, "invalid public key");
     };
 
-    let row: Option<(String, String, String, i64)> = match sqlx::query_as(
-        "SELECT subject, public_key, permissions_json, admin \
+    type SshVerifyRow = (String, String, String, i64, Option<String>, Option<i64>);
+    let row: Option<SshVerifyRow> = match sqlx::query_as(
+        "SELECT subject, public_key, permissions_json, admin, parent_jti, expires_at \
          FROM user_ssh_keys WHERE fingerprint = $1",
     )
     .bind(&fingerprint)
@@ -1300,7 +1363,8 @@ pub async fn ssh_verify_handler(
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
         }
     };
-    let Some((subject, stored_public_key, perms_json, admin_int)) = row else {
+    let Some((subject, stored_public_key, perms_json, admin_int, parent_jti, key_expires_at)) = row
+    else {
         return json_err(StatusCode::UNAUTHORIZED, "unregistered SSH key");
     };
     if let Some(expected_user) = entry.username.as_deref()
@@ -1323,6 +1387,31 @@ pub async fn ssh_verify_handler(
         );
     }
 
+    if let Some(ref pjti) = parent_jti {
+        match is_jti_revoked(&state.pool, pjti).await {
+            Ok(true) => {
+                return json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "parent session for SSH key has been revoked",
+                );
+            }
+            Ok(false) => {}
+            Err((code, msg)) => return json_err(code, msg),
+        }
+    }
+
+    let now = unix_now();
+    let ttl_secs = match key_expires_at.filter(|e| *e > 0) {
+        Some(exp) => {
+            let rem = (exp as u64).saturating_sub(now);
+            if rem == 0 {
+                return json_err(StatusCode::UNAUTHORIZED, "SSH key parent session expired");
+            }
+            DEFAULT_MINTED_TOKEN_TTL_SECS.min(rem)
+        }
+        None => DEFAULT_MINTED_TOKEN_TTL_SECS,
+    };
+
     let permissions: WarpAccess = serde_json::from_str(&perms_json).unwrap_or_default();
     match mint_user_token(
         &state,
@@ -1330,7 +1419,7 @@ pub async fn ssh_verify_handler(
         &subject,
         admin_int != 0,
         permissions,
-        DEFAULT_MINTED_TOKEN_TTL_SECS,
+        ttl_secs,
     )
     .await
     {

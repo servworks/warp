@@ -13,117 +13,8 @@ use uuid::Uuid;
 
 use crate::server::control::ca_crypto::resolve_ca_key;
 use crate::server::control::db::{now_rfc3339, offset_rfc3339};
-use crate::server::control::token_hash::hash_token;
 
-use super::{
-    DeviceSummary, MIGRATIONS, TunnelRow, TunnelSummary, generate_secret_token, parse_opt_uuid,
-    parse_uuid, print_output, resolve_org_id,
-};
-
-#[derive(Subcommand, Debug)]
-pub enum RouteAdminCommand {
-    /// Advertise a subnet route through an endpoint
-    SubnetAdd {
-        #[arg(long)]
-        network: Uuid,
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        cidr: String,
-        #[arg(long, default_value = "")]
-        description: String,
-    },
-    /// Delete a subnet route by UUID
-    SubnetDelete { id: Uuid },
-    /// Add an internal DNS hostname route
-    HostnameAdd {
-        #[arg(long)]
-        network: Uuid,
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        hostname: String,
-        #[arg(long)]
-        target_ip: String,
-    },
-    /// Delete a hostname route by UUID
-    HostnameDelete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ServeAdminCommand {
-    /// Expose a local service privately over the mesh
-    Create {
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        local_port: i32,
-        #[arg(long, default_value = "https")]
-        protocol: String,
-        #[arg(long)]
-        hostname: String,
-        #[arg(long, default_value = "all_peers")]
-        access_mode: String,
-        #[arg(long = "allowed-tag")]
-        allowed_tags: Vec<String>,
-    },
-    /// Delete a private serve by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SshAdminCommand {
-    /// Terminate an active SSH session by UUID
-    Kill { id: Uuid },
-    /// Add an SSH access policy rule
-    PolicyAdd {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        network: Option<Uuid>,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        src: String,
-        #[arg(long)]
-        dst: String,
-        #[arg(long = "user")]
-        allowed_users: Vec<String>,
-        #[arg(long, default_value_t = false)]
-        record: bool,
-        #[arg(long, default_value = "allow")]
-        action: String,
-    },
-    /// Delete an SSH policy rule by UUID
-    PolicyDelete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum TransferAdminCommand {
-    /// Accept or reject a pending file transfer
-    Decide {
-        id: Uuid,
-        #[arg(long)]
-        decision: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum DomainAdminCommand {
-    /// Add a custom domain for an organization
-    Add {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        domain: String,
-        #[arg(long)]
-        edge: Option<Uuid>,
-        #[arg(long, default_value = "acme_http01")]
-        tls_mode: String,
-    },
-    /// Delete a custom domain by UUID
-    Delete { id: Uuid },
-}
+use super::{DeviceSummary, MIGRATIONS, parse_opt_uuid, parse_uuid, resolve_org_id};
 
 #[derive(Subcommand, Debug)]
 pub enum CaAdminCommand {
@@ -132,154 +23,6 @@ pub enum CaAdminCommand {
         #[arg(long)]
         org: String,
     },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum PolicyAdminCommand {
-    /// Add an ACL policy rule
-    Add {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        network: Option<Uuid>,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        action: String,
-        #[arg(long)]
-        src: String,
-        #[arg(long)]
-        dst: String,
-        #[arg(long, default_value = "any")]
-        protocol: String,
-        #[arg(long, default_value = "*")]
-        ports: String,
-        #[arg(long, default_value_t = 100)]
-        priority: i32,
-    },
-    /// Delete an ACL policy rule by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum PostureAdminCommand {
-    /// Add a device posture definition
-    Add {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        network: Option<Uuid>,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        expression: String,
-        #[arg(long, default_value = "warn")]
-        enforcement: String,
-        #[arg(long, default_value = "")]
-        remediation: String,
-    },
-    /// Delete a posture definition by UUID
-    Delete { id: Uuid },
-    /// Set organization posture enforcement mode
-    Enforcement {
-        #[arg(long)]
-        mode: String,
-        #[arg(long)]
-        org: Option<String>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum TagAdminCommand {
-    /// Define an organization tag
-    Add {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        #[arg(long, default_value_t = false)]
-        auto_approve: bool,
-    },
-    /// Delete a tag definition by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum GroupAdminCommand {
-    /// Create a node group and assign endpoints
-    Add {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        network: Option<Uuid>,
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        #[arg(long = "endpoint")]
-        endpoints: Vec<String>,
-    },
-    /// Delete a node group by UUID
-    Delete { id: Uuid },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum UserAdminCommand {
-    /// Create or invite a user
-    Invite {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        email: String,
-        #[arg(long, default_value = "member")]
-        role: String,
-        #[arg(long)]
-        org: Option<String>,
-    },
-    /// Update a user's role
-    SetRole {
-        user_id: String,
-        #[arg(long)]
-        role: String,
-    },
-    /// Delete a user by ID
-    Delete { user_id: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RoleAdminCommand {
-    /// Create an organization role
-    Add {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value_t = 50)]
-        position: i32,
-        #[arg(long = "permission")]
-        permissions: Vec<String>,
-    },
-    /// Delete a role by ID
-    Delete { id: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ApiKeyAdminCommand {
-    /// Mint a scoped API key
-    Create {
-        #[arg(long)]
-        org: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long = "scope")]
-        scopes: Vec<String>,
-        #[arg(long, default_value_t = 90)]
-        ttl_days: i64,
-    },
-    /// Revoke an API key by UUID
-    Revoke { id: Uuid },
 }
 
 #[derive(Debug, Serialize)]
@@ -321,7 +64,7 @@ pub struct SubnetRouteSummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct SubnetRouteRow {
+pub(crate) struct SubnetRouteRow {
     id: String,
     network_id: String,
     endpoint_id: String,
@@ -331,7 +74,7 @@ struct SubnetRouteRow {
 }
 
 impl SubnetRouteRow {
-    fn into_summary(self) -> Result<SubnetRouteSummary> {
+    pub(crate) fn into_summary(self) -> Result<SubnetRouteSummary> {
         Ok(SubnetRouteSummary {
             id: parse_uuid(&self.id)?,
             network_id: parse_uuid(&self.network_id)?,
@@ -354,7 +97,7 @@ pub struct HostnameRouteSummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct HostnameRouteRow {
+pub(crate) struct HostnameRouteRow {
     id: String,
     network_id: String,
     endpoint_id: String,
@@ -364,7 +107,7 @@ struct HostnameRouteRow {
 }
 
 impl HostnameRouteRow {
-    fn into_summary(self) -> Result<HostnameRouteSummary> {
+    pub(crate) fn into_summary(self) -> Result<HostnameRouteSummary> {
         Ok(HostnameRouteSummary {
             id: parse_uuid(&self.id)?,
             network_id: parse_uuid(&self.network_id)?,
@@ -389,7 +132,7 @@ pub struct DomainSummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct DomainRow {
+pub(crate) struct DomainRow {
     id: String,
     organization_id: String,
     domain: String,
@@ -401,7 +144,7 @@ struct DomainRow {
 }
 
 impl DomainRow {
-    fn into_summary(self) -> Result<DomainSummary> {
+    pub(crate) fn into_summary(self) -> Result<DomainSummary> {
         Ok(DomainSummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -596,7 +339,7 @@ pub struct ApiKeySummary {
 }
 
 #[derive(sqlx::FromRow)]
-struct ApiKeyRow {
+pub(crate) struct ApiKeyRow {
     id: String,
     organization_id: String,
     name: String,
@@ -608,7 +351,7 @@ struct ApiKeyRow {
 }
 
 impl ApiKeyRow {
-    fn into_summary(self) -> Result<ApiKeySummary> {
+    pub(crate) fn into_summary(self) -> Result<ApiKeySummary> {
         Ok(ApiKeySummary {
             id: parse_uuid(&self.id)?,
             organization_id: self.organization_id,
@@ -762,7 +505,10 @@ fn extract_cn_from_pem_or_default(pem: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
-async fn resolve_device_context(pool: &SqlitePool, endpoint_id: &str) -> Result<(String, Uuid)> {
+pub(crate) async fn resolve_device_context(
+    pool: &SqlitePool,
+    endpoint_id: &str,
+) -> Result<(String, Uuid)> {
     let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT d.organization_id, nm.network_id \
          FROM devices d \
@@ -791,7 +537,7 @@ async fn resolve_device_context(pool: &SqlitePool, endpoint_id: &str) -> Result<
     Ok((org_id, net_id))
 }
 
-async fn resolve_org_network(
+pub(crate) async fn resolve_org_network(
     pool: &SqlitePool,
     org_id: &str,
     network: Option<Uuid>,
@@ -878,1077 +624,78 @@ pub async fn enrich_devices(pool: &SqlitePool, devices: &mut [DeviceSummary]) ->
     Ok(())
 }
 
-pub async fn run_device_tag_add(
+pub async fn rotate_internal_ca(
     pool: &SqlitePool,
-    endpoint_id: String,
-    tag: String,
-    json: bool,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO device_tags (endpoint_id, tag) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(&endpoint_id)
-    .bind(&tag)
-    .execute(pool)
-    .await?;
-    let out = serde_json::json!({ "endpoint_id": endpoint_id, "tag": tag, "added": true });
-    print_output(json, &out, || println!("added tag {tag} to {endpoint_id}"))?;
-    Ok(())
-}
-
-pub async fn run_device_tag_remove(
-    pool: &SqlitePool,
-    endpoint_id: String,
-    tag: String,
-    json: bool,
-) -> Result<()> {
-    sqlx::query("DELETE FROM device_tags WHERE endpoint_id = $1 AND tag = $2")
-        .bind(&endpoint_id)
-        .bind(&tag)
-        .execute(pool)
-        .await?;
-    let out = serde_json::json!({ "endpoint_id": endpoint_id, "tag": tag, "removed": true });
-    print_output(json, &out, || {
-        println!("removed tag {tag} from {endpoint_id}")
-    })?;
-    Ok(())
-}
-
-pub async fn run_device_label_set(
-    pool: &SqlitePool,
-    endpoint_id: String,
-    key: String,
-    value: String,
-    json: bool,
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT labels FROM devices WHERE endpoint_id = $1")
-            .bind(&endpoint_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((labels_raw,)) = existing else {
-        bail!("device not found: {endpoint_id}");
-    };
-    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&labels_raw)
-        .unwrap_or_default();
-    map.insert(key.clone(), serde_json::Value::String(value.clone()));
-    let updated = serde_json::to_string(&map)?;
-    sqlx::query("UPDATE devices SET labels = $2 WHERE endpoint_id = $1")
-        .bind(&endpoint_id)
-        .bind(&updated)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let out = serde_json::json!({ "endpoint_id": endpoint_id, "key": key, "value": value });
-    print_output(json, &out, || {
-        println!("set label {key}={value} on {endpoint_id}")
-    })?;
-    Ok(())
-}
-
-pub async fn run_device_label_delete(
-    pool: &SqlitePool,
-    endpoint_id: String,
-    key: String,
-    json: bool,
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT labels FROM devices WHERE endpoint_id = $1")
-            .bind(&endpoint_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((labels_raw,)) = existing else {
-        bail!("device not found: {endpoint_id}");
-    };
-    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&labels_raw)
-        .unwrap_or_default();
-    map.remove(&key);
-    let updated = serde_json::to_string(&map)?;
-    sqlx::query("UPDATE devices SET labels = $2 WHERE endpoint_id = $1")
-        .bind(&endpoint_id)
-        .bind(&updated)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let out = serde_json::json!({ "endpoint_id": endpoint_id, "deleted_key": key });
-    print_output(json, &out, || {
-        println!("deleted label {key} from {endpoint_id}")
-    })?;
-    Ok(())
-}
-
-pub async fn run_device_exit_node(
-    pool: &SqlitePool,
-    endpoint_id: String,
-    enabled: bool,
-    json: bool,
-) -> Result<()> {
-    let (_org_id, net_id) = resolve_device_context(pool, &endpoint_id).await?;
-    let now = now_rfc3339();
-    sqlx::query(
-        "INSERT INTO exit_node_config (endpoint_id, network_id, enabled) \
-         VALUES ($1, $2, $3) \
-         ON CONFLICT (endpoint_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = $4",
-    )
-    .bind(&endpoint_id)
-    .bind(net_id.to_string())
-    .bind(enabled)
-    .bind(&now)
-    .execute(pool)
-    .await?;
-    let out = serde_json::json!({ "endpoint_id": endpoint_id, "exit_node": enabled });
-    print_output(json, &out, || {
-        println!("exit node {endpoint_id} enabled={enabled}")
-    })?;
-    Ok(())
-}
-
-pub async fn run_device_send_consent(
-    pool: &SqlitePool,
-    endpoint_id: String,
-    mode: String,
-    json: bool,
-) -> Result<()> {
-    if !matches!(mode.as_str(), "auto_accept" | "prompt" | "deny") {
-        bail!("invalid consent mode: {mode}");
-    }
-    let (org_id,): (String,) =
-        sqlx::query_as("SELECT organization_id FROM devices WHERE endpoint_id = $1")
-            .bind(&endpoint_id)
-            .fetch_one(pool)
-            .await
-            .context("device not found")?;
-    let now = now_rfc3339();
-    sqlx::query(
-        "INSERT INTO endpoint_send_settings (endpoint_id, organization_id, consent_mode) \
-         VALUES ($1, $2, $3) \
-         ON CONFLICT (endpoint_id) DO UPDATE SET consent_mode = EXCLUDED.consent_mode, updated_at = $4",
-    )
-    .bind(&endpoint_id)
-    .bind(&org_id)
-    .bind(&mode)
-    .bind(&now)
-    .execute(pool)
-    .await?;
-    let out = serde_json::json!({ "endpoint_id": endpoint_id, "consent_mode": mode });
-    print_output(json, &out, || {
-        println!("send consent {endpoint_id} mode={mode}")
-    })?;
-    Ok(())
-}
-
-pub async fn run_route(pool: &SqlitePool, command: RouteAdminCommand, json: bool) -> Result<()> {
+    command: &CaAdminCommand,
+) -> Result<InternalCaSummary> {
     match command {
-        RouteAdminCommand::SubnetAdd {
-            network,
-            endpoint,
-            cidr,
-            description,
-        } => {
-            let id = Uuid::now_v7().to_string();
-            let row: SubnetRouteRow = sqlx::query_as(
-                "INSERT INTO subnet_routes (id, endpoint_id, network_id, cidr, description, enabled) \
-                 VALUES ($1, $2, $3, $4, $5, 1) \
-                 RETURNING id, network_id, endpoint_id, cidr, COALESCE(description, '') AS description, enabled",
-            )
-            .bind(&id)
-            .bind(&endpoint)
-            .bind(network.to_string())
-            .bind(&cidr)
-            .bind(&description)
-            .fetch_one(pool)
-            .await?;
-            let row = row.into_summary()?;
-            print_output(json, &row, || {
-                println!("added subnet route {} ({})", row.cidr, row.id)
-            })?;
-        }
-        RouteAdminCommand::SubnetDelete { id } => {
-            sqlx::query("DELETE FROM subnet_routes WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted subnet route {id}"))?;
-        }
-        RouteAdminCommand::HostnameAdd {
-            network,
-            endpoint,
-            hostname,
-            target_ip,
-        } => {
-            let id = Uuid::now_v7().to_string();
-            let row: HostnameRouteRow = sqlx::query_as(
-                "INSERT INTO hostname_routes (id, endpoint_id, network_id, hostname, target_ip, enabled) \
-                 VALUES ($1, $2, $3, $4, $5, 1) \
-                 RETURNING id, network_id, endpoint_id, hostname, COALESCE(target_ip, '') AS target_ip, enabled",
-            )
-            .bind(&id)
-            .bind(&endpoint)
-            .bind(network.to_string())
-            .bind(&hostname)
-            .bind(&target_ip)
-            .fetch_one(pool)
-            .await?;
-            let row = row.into_summary()?;
-            print_output(json, &row, || {
-                println!("added hostname route {} -> {}", row.hostname, row.target_ip)
-            })?;
-        }
-        RouteAdminCommand::HostnameDelete { id } => {
-            sqlx::query("DELETE FROM hostname_routes WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted hostname route {id}"))?;
-        }
+        CaAdminCommand::Rotate { org } => rotate_internal_ca_for_org(pool, org).await,
     }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_tunnel_create(
+pub(crate) async fn rotate_internal_ca_for_org(
     pool: &SqlitePool,
-    endpoint: String,
-    local_port: i32,
-    protocol: String,
-    subdomain: String,
-    edge: Option<Uuid>,
-    basic_auth_user: Option<String>,
-    domain: String,
-    json: bool,
-) -> Result<()> {
-    let (org_id, net_id) = resolve_device_context(pool, &endpoint).await?;
-    let edge_domain = if let Some(edge_id) = edge {
-        let found: Option<(String,)> = sqlx::query_as("SELECT domain FROM edges WHERE id = $1")
-            .bind(edge_id.to_string())
-            .fetch_optional(pool)
-            .await?;
-        found.map(|(d,)| d).unwrap_or(domain)
-    } else {
-        domain
-    };
-    let public_hostname = format!("{subdomain}.{edge_domain}");
-    let id = Uuid::now_v7().to_string();
-    let row: TunnelRow = sqlx::query_as(
-        "INSERT INTO tunnels (id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, subdomain, public_hostname, status, basic_auth_user) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10) \
-         RETURNING id, organization_id, network_id, endpoint_id, edge_id, local_port, protocol, \
-                   subdomain, public_hostname, status, basic_auth_user, error_message, \
-                   expires_at, created_at",
-    )
-    .bind(&id)
-    .bind(&org_id)
-    .bind(net_id.to_string())
-    .bind(&endpoint)
-    .bind(edge.map(|e| e.to_string()))
-    .bind(local_port)
-    .bind(&protocol)
-    .bind(&subdomain)
-    .bind(&public_hostname)
-    .bind(basic_auth_user.as_deref())
-    .fetch_one(pool)
-    .await?;
-    let row: TunnelSummary = row.into_summary()?;
-    print_output(json, &row, || {
-        println!("created tunnel {} ({})", row.public_hostname, row.id)
-    })?;
-    Ok(())
-}
-
-pub async fn run_tunnel_rule_add(
-    pool: &SqlitePool,
-    tunnel_id: Uuid,
-    kind: String,
-    match_pattern: String,
-    target_port: i32,
-    strip_prefix: bool,
-    json: bool,
-) -> Result<()> {
-    let (org_id,): (String,) = sqlx::query_as("SELECT organization_id FROM tunnels WHERE id = $1")
-        .bind(tunnel_id.to_string())
+    org: &str,
+) -> Result<InternalCaSummary> {
+    let org_id = resolve_org_id(pool, org).await?;
+    let (slug,): (String,) = sqlx::query_as("SELECT slug FROM organization WHERE id = $1")
+        .bind(&org_id)
         .fetch_one(pool)
-        .await
-        .context("tunnel not found")?;
-    let (path_pattern, external_port) = if kind == "port" {
-        let port: i32 = match_pattern
-            .trim()
-            .parse()
-            .context("port match pattern must be a valid port number")?;
-        (None, Some(port))
-    } else {
-        (Some(match_pattern.clone()), None)
-    };
+        .await?;
+    let common_name = format!("{slug} Internal CA");
+
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, &common_name);
+    let key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key)?;
+    let cert_pem = format!("# CN={common_name}\n{}", cert.pem());
+    let fingerprint = format!("sha256:{}", hex::encode(Sha256::digest(cert.der())));
+    let encrypted_key = encrypt_pem_if_configured(&key.serialize_pem())?;
+
+    let now = now_rfc3339();
+    let not_after = offset_rfc3339(5 * 365 * 86_400);
     let id = Uuid::now_v7();
     let id_str = id.to_string();
-    let (priority,): (i32,) = sqlx::query_as(
-        "INSERT INTO tunnel_routing_rules (id, tunnel_id, organization_id, kind, priority, path_pattern, external_port, target_port) \
-         VALUES ($1, $2, $3, $4, 100, $5, $6, $7) \
-         RETURNING priority",
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE organization_cas SET status = 'rotated', rotated_at = $2 \
+         WHERE organization_id = $1 AND status = 'active'",
+    )
+    .bind(&org_id)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let (created_at,): (String,) = sqlx::query_as(
+        "INSERT INTO organization_cas (id, organization_id, status, certificate_pem, encrypted_private_key, fingerprint_sha256, not_before, not_after) \
+         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7) \
+         RETURNING created_at",
     )
     .bind(&id_str)
-    .bind(tunnel_id.to_string())
     .bind(&org_id)
-    .bind(&kind)
-    .bind(path_pattern.as_deref())
-    .bind(external_port)
-    .bind(target_port)
-    .fetch_one(pool)
+    .bind(&cert_pem)
+    .bind(&encrypted_key)
+    .bind(&fingerprint)
+    .bind(&now)
+    .bind(&not_after)
+    .fetch_one(&mut *tx)
     .await?;
-    let out = TunnelRuleSummary {
+    tx.commit().await?;
+
+    Ok(InternalCaSummary {
         id,
-        tunnel_id,
-        kind,
-        match_pattern,
-        target_port,
-        strip_prefix,
-        priority,
-        enabled: true,
-    };
-    print_output(json, &out, || println!("added tunnel rule {}", out.id))?;
-    Ok(())
-}
-
-pub async fn run_tunnel_rule_delete(pool: &SqlitePool, id: Uuid, json: bool) -> Result<()> {
-    sqlx::query("DELETE FROM tunnel_routing_rules WHERE id = $1")
-        .bind(id.to_string())
-        .execute(pool)
-        .await?;
-    let out = serde_json::json!({ "deleted": id });
-    print_output(json, &out, || println!("deleted tunnel rule {id}"))?;
-    Ok(())
-}
-
-pub async fn run_serve(pool: &SqlitePool, command: ServeAdminCommand, json: bool) -> Result<()> {
-    match command {
-        ServeAdminCommand::Create {
-            endpoint,
-            local_port,
-            protocol,
-            hostname,
-            access_mode,
-            allowed_tags,
-        } => {
-            let (org_id, net_id) = resolve_device_context(pool, &endpoint).await?;
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-            let allowed_tags_json = serde_json::to_string(&allowed_tags)?;
-            let (created_at,): (String,) = sqlx::query_as(
-                "INSERT INTO serves (id, organization_id, network_id, endpoint_id, local_port, protocol, internal_hostname, status, access_mode, allowed_tags) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9) \
-                 RETURNING created_at",
-            )
-            .bind(&id_str)
-            .bind(&org_id)
-            .bind(net_id.to_string())
-            .bind(&endpoint)
-            .bind(local_port)
-            .bind(&protocol)
-            .bind(&hostname)
-            .bind(&access_mode)
-            .bind(&allowed_tags_json)
-            .fetch_one(pool)
-            .await?;
-            let out = ServeSummary {
-                id,
-                organization_id: org_id,
-                network_id: net_id,
-                endpoint_id: endpoint,
-                local_port,
-                protocol,
-                internal_hostname: hostname,
-                access_mode,
-                allowed_tags,
-                status: "active".to_string(),
-                active_sessions: 0,
-                created_at,
-            };
-            print_output(json, &out, || {
-                println!("created serve {} ({})", out.internal_hostname, out.id)
-            })?;
-        }
-        ServeAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM serves WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted serve {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_ssh(pool: &SqlitePool, command: SshAdminCommand, json: bool) -> Result<()> {
-    match command {
-        SshAdminCommand::Kill { id } => {
-            let now = now_rfc3339();
-            sqlx::query("UPDATE ssh_sessions SET status = 'killed', ended_at = $2 WHERE id = $1")
-                .bind(id.to_string())
-                .bind(&now)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "terminated": id });
-            print_output(json, &out, || println!("terminated ssh session {id}"))?;
-        }
-        SshAdminCommand::PolicyAdd {
-            org,
-            network,
-            name,
-            src,
-            dst,
-            allowed_users,
-            record,
-            action,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let net_id = resolve_org_network(pool, &org_id, network).await?;
-            let db_action = if action == "deny" { "deny" } else { "accept" };
-            let src_json = serde_json::to_string(&selector_to_json(&src, Some(&name)))?;
-            let dst_json = serde_json::to_string(&selector_to_json(&dst, None))?;
-            let users_json = serde_json::to_string(&allowed_users)?;
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-            let (priority,): (i32,) = sqlx::query_as(
-                "INSERT INTO ssh_policies (id, network_id, src_selector, dst_selector, action, users, record, priority) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, 100) \
-                 RETURNING priority",
-            )
-            .bind(&id_str)
-            .bind(net_id.to_string())
-            .bind(&src_json)
-            .bind(&dst_json)
-            .bind(db_action)
-            .bind(&users_json)
-            .bind(record)
-            .fetch_one(pool)
-            .await?;
-            let out = SshPolicySummary {
-                id,
-                organization_id: org_id,
-                network_id: Some(net_id),
-                name,
-                src,
-                dst,
-                allowed_users,
-                record_session: record,
-                action: if db_action == "deny" {
-                    "deny".to_string()
-                } else {
-                    "allow".to_string()
-                },
-                priority,
-            };
-            print_output(json, &out, || println!("added ssh policy {}", out.id))?;
-        }
-        SshAdminCommand::PolicyDelete { id } => {
-            sqlx::query("DELETE FROM ssh_policies WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted ssh policy {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_transfer(
-    pool: &SqlitePool,
-    command: TransferAdminCommand,
-    json: bool,
-) -> Result<()> {
-    match command {
-        TransferAdminCommand::Decide { id, decision } => {
-            let status = match decision.as_str() {
-                "accept" => "transferring",
-                "reject" => "rejected",
-                _ => bail!("decision must be accept or reject"),
-            };
-            sqlx::query("UPDATE file_transfers SET status = $2 WHERE id = $1")
-                .bind(id.to_string())
-                .bind(status)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "id": id, "status": status });
-            print_output(json, &out, || println!("transfer {id} -> {status}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_domain(pool: &SqlitePool, command: DomainAdminCommand, json: bool) -> Result<()> {
-    match command {
-        DomainAdminCommand::Add {
-            org,
-            domain,
-            edge,
-            tls_mode,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let id = Uuid::now_v7().to_string();
-            let row: DomainRow = sqlx::query_as(
-                "INSERT INTO organization_domains (id, organization_id, domain, edge_id, tls_mode, verified) \
-                 VALUES ($1, $2, $3, $4, $5, 0) \
-                 RETURNING id, organization_id, domain, edge_id, tls_mode, verified, \
-                           cert_valid_until, created_at",
-            )
-            .bind(&id)
-            .bind(&org_id)
-            .bind(&domain)
-            .bind(edge.map(|e| e.to_string()))
-            .bind(&tls_mode)
-            .fetch_one(pool)
-            .await?;
-            let row = row.into_summary()?;
-            print_output(json, &row, || {
-                println!("added domain {} ({})", row.domain, row.id)
-            })?;
-        }
-        DomainAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM organization_domains WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted domain {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_ca(pool: &SqlitePool, command: CaAdminCommand, json: bool) -> Result<()> {
-    match command {
-        CaAdminCommand::Rotate { org } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let (slug,): (String,) = sqlx::query_as("SELECT slug FROM organization WHERE id = $1")
-                .bind(&org_id)
-                .fetch_one(pool)
-                .await?;
-            let common_name = format!("{slug} Internal CA");
-
-            let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
-            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            params
-                .distinguished_name
-                .push(rcgen::DnType::CommonName, &common_name);
-            let key = rcgen::KeyPair::generate()?;
-            let cert = params.self_signed(&key)?;
-            let cert_pem = format!("# CN={common_name}\n{}", cert.pem());
-            let fingerprint = format!("sha256:{}", hex::encode(Sha256::digest(cert.der())));
-            let encrypted_key = encrypt_pem_if_configured(&key.serialize_pem())?;
-
-            let now = now_rfc3339();
-            let not_after = offset_rfc3339(5 * 365 * 86_400);
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-
-            let mut tx = pool.begin().await?;
-            sqlx::query(
-                "UPDATE organization_cas SET status = 'rotated', rotated_at = $2 \
-                 WHERE organization_id = $1 AND status = 'active'",
-            )
-            .bind(&org_id)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-
-            let (created_at,): (String,) = sqlx::query_as(
-                "INSERT INTO organization_cas (id, organization_id, status, certificate_pem, encrypted_private_key, fingerprint_sha256, not_before, not_after) \
-                 VALUES ($1, $2, 'active', $3, $4, $5, $6, $7) \
-                 RETURNING created_at",
-            )
-            .bind(&id_str)
-            .bind(&org_id)
-            .bind(&cert_pem)
-            .bind(&encrypted_key)
-            .bind(&fingerprint)
-            .bind(&now)
-            .bind(&not_after)
-            .fetch_one(&mut *tx)
-            .await?;
-            tx.commit().await?;
-
-            let out = InternalCaSummary {
-                id,
-                organization_id: org_id,
-                common_name,
-                fingerprint,
-                status: "active".to_string(),
-                not_after,
-                issued_certs: 0,
-                created_at,
-            };
-            print_output(json, &out, || {
-                println!("rotated internal CA {} ({})", out.common_name, out.id)
-            })?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_policy(pool: &SqlitePool, command: PolicyAdminCommand, json: bool) -> Result<()> {
-    match command {
-        PolicyAdminCommand::Add {
-            org,
-            network,
-            name,
-            action,
-            src,
-            dst,
-            protocol,
-            ports,
-            priority,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let scope = if network.is_some() {
-                "network"
-            } else {
-                "organization"
-            };
-            let src_json = serde_json::to_string(&selector_to_json(&src, None))?;
-            let dst_json = serde_json::to_string(&selector_to_json(&dst, None))?;
-            let ports_json = serde_json::to_string(&ports_to_json(&ports))?;
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-            sqlx::query(
-                "INSERT INTO policies (id, organization_id, network_id, scope, slug, src_selector, dst_selector, action, ports, protocol, priority, enabled) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)",
-            )
-            .bind(&id_str)
-            .bind(&org_id)
-            .bind(network.map(|n| n.to_string()))
-            .bind(scope)
-            .bind(&name)
-            .bind(&src_json)
-            .bind(&dst_json)
-            .bind(&action)
-            .bind(&ports_json)
-            .bind(&protocol)
-            .bind(priority)
-            .execute(pool)
-            .await?;
-            let out = PolicyRuleSummary {
-                id,
-                organization_id: org_id,
-                network_id: network,
-                name,
-                action,
-                src,
-                dst,
-                protocol,
-                ports,
-                priority,
-                enabled: true,
-            };
-            print_output(json, &out, || {
-                println!("added policy {} ({})", out.name, out.id)
-            })?;
-        }
-        PolicyAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM policies WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted policy {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_posture(
-    pool: &SqlitePool,
-    command: PostureAdminCommand,
-    json: bool,
-) -> Result<()> {
-    match command {
-        PostureAdminCommand::Add {
-            org,
-            network,
-            name,
-            expression,
-            enforcement,
-            remediation,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let assertions = serde_json::to_string(&serde_json::json!({
-                "expression": expression,
-                "enforcement": enforcement,
-                "remediation": remediation,
-                "enabled": true,
-            }))?;
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-            sqlx::query(
-                "INSERT INTO posture_definitions (id, organization_id, network_id, name, description, assertions) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(&id_str)
-            .bind(&org_id)
-            .bind(network.map(|n| n.to_string()))
-            .bind(&name)
-            .bind(&remediation)
-            .bind(&assertions)
-            .execute(pool)
-            .await?;
-            let out = PostureDefinitionSummary {
-                id,
-                organization_id: org_id,
-                network_id: network,
-                name,
-                expression,
-                enforcement,
-                remediation,
-                enabled: true,
-            };
-            print_output(json, &out, || {
-                println!("added posture definition {} ({})", out.name, out.id)
-            })?;
-        }
-        PostureAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM posture_definitions WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted posture definition {id}"))?;
-        }
-        PostureAdminCommand::Enforcement { mode, org } => {
-            if !matches!(mode.as_str(), "monitor" | "warn" | "enforce") {
-                bail!("posture enforcement mode must be monitor, warn, or enforce");
-            }
-            let org_ids: Vec<String> = match org {
-                Some(ref o) => vec![resolve_org_id(pool, o).await?],
-                None => {
-                    let rows: Vec<(String,)> =
-                        sqlx::query_as("SELECT id FROM organization WHERE deleted_at IS NULL")
-                            .fetch_all(pool)
-                            .await?;
-                    rows.into_iter().map(|(id,)| id).collect()
-                }
-            };
-            let now = now_rfc3339();
-            for org_id in &org_ids {
-                let updated = sqlx::query(
-                    "UPDATE posture_org_settings SET mode = $2, updated_at = $3 \
-                     WHERE organization_id = $1 AND network_id IS NULL",
-                )
-                .bind(org_id)
-                .bind(&mode)
-                .bind(&now)
-                .execute(pool)
-                .await?;
-                if updated.rows_affected() == 0 {
-                    let id = Uuid::now_v7().to_string();
-                    sqlx::query(
-                        "INSERT INTO posture_org_settings (id, organization_id, mode, updated_at) \
-                         VALUES ($1, $2, $3, $4)",
-                    )
-                    .bind(&id)
-                    .bind(org_id)
-                    .bind(&mode)
-                    .bind(&now)
-                    .execute(pool)
-                    .await?;
-                }
-            }
-            let out = serde_json::json!({ "mode": mode, "organizations": org_ids.len() });
-            print_output(json, &out, || {
-                println!("set posture enforcement mode={mode}")
-            })?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_tag(pool: &SqlitePool, command: TagAdminCommand, json: bool) -> Result<()> {
-    match command {
-        TagAdminCommand::Add {
-            org,
-            name,
-            description,
-            auto_approve,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let meta = serde_json::to_string(&serde_json::json!({
-                "description": description,
-                "auto_approve": auto_approve,
-            }))?;
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-            let (created_at,): (String,) = sqlx::query_as(
-                "INSERT INTO tag_definitions (id, organization_id, name, owners) \
-                 VALUES ($1, $2, $3, $4) \
-                 RETURNING created_at",
-            )
-            .bind(&id_str)
-            .bind(&org_id)
-            .bind(&name)
-            .bind(&meta)
-            .fetch_one(pool)
-            .await?;
-            let out = TagDefinitionSummary {
-                id,
-                organization_id: org_id,
-                name,
-                description,
-                auto_approve,
-                created_at,
-            };
-            print_output(json, &out, || {
-                println!("added tag {} ({})", out.name, out.id)
-            })?;
-        }
-        TagAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM tag_definitions WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted tag {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_group(pool: &SqlitePool, command: GroupAdminCommand, json: bool) -> Result<()> {
-    match command {
-        GroupAdminCommand::Add {
-            org,
-            network,
-            name,
-            description,
-            endpoints,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let net_id = resolve_org_network(pool, &org_id, network).await?;
-            let id = Uuid::now_v7();
-            let id_str = id.to_string();
-            let mut tx = pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO node_groups (id, network_id, name, ha_enabled) \
-                 VALUES ($1, $2, $3, 1)",
-            )
-            .bind(&id_str)
-            .bind(net_id.to_string())
-            .bind(&name)
-            .execute(&mut *tx)
-            .await?;
-            for ep in &endpoints {
-                sqlx::query(
-                    "INSERT INTO node_group_members (group_id, endpoint_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                )
-                .bind(&id_str)
-                .bind(ep)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-            let out = NodeGroupSummary {
-                id,
-                organization_id: org_id,
-                name,
-                description,
-                endpoint_ids: endpoints,
-            };
-            print_output(json, &out, || {
-                println!("added node group {} ({})", out.name, out.id)
-            })?;
-        }
-        GroupAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM node_groups WHERE id = $1")
-                .bind(id.to_string())
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted node group {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_user(pool: &SqlitePool, command: UserAdminCommand, json: bool) -> Result<()> {
-    match command {
-        UserAdminCommand::Invite {
-            name,
-            email,
-            role,
-            org,
-        } => {
-            let id = format!("usr_{}", Uuid::now_v7().simple());
-            let (created_at,): (String,) = sqlx::query_as(
-                r#"INSERT INTO "user" (id, name, email, email_verified, role)
-                   VALUES ($1, $2, $3, 0, $4)
-                   RETURNING created_at"#,
-            )
-            .bind(&id)
-            .bind(&name)
-            .bind(&email)
-            .bind(&role)
-            .fetch_one(pool)
-            .await?;
-            if let Some(org_ref) = org {
-                let org_id = resolve_org_id(pool, &org_ref).await?;
-                let member_id = format!("mem_{}", Uuid::now_v7().simple());
-                sqlx::query(
-                    "INSERT INTO member (id, organization_id, user_id, role) \
-                     VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                )
-                .bind(&member_id)
-                .bind(&org_id)
-                .bind(&id)
-                .bind(&role)
-                .execute(pool)
-                .await?;
-            }
-            let out = UserSummary {
-                id,
-                name,
-                email,
-                role,
-                status: "invited".to_string(),
-                last_active_at: None,
-                created_at,
-            };
-            print_output(json, &out, || {
-                println!("invited user {} ({})", out.email, out.id)
-            })?;
-        }
-        UserAdminCommand::SetRole { user_id, role } => {
-            let now = now_rfc3339();
-            let res = sqlx::query(r#"UPDATE "user" SET role = $2, updated_at = $3 WHERE id = $1"#)
-                .bind(&user_id)
-                .bind(&role)
-                .bind(&now)
-                .execute(pool)
-                .await?;
-            if res.rows_affected() == 0 {
-                bail!("user not found: {user_id}");
-            }
-            sqlx::query("UPDATE member SET role = $2 WHERE user_id = $1")
-                .bind(&user_id)
-                .bind(&role)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "user_id": user_id, "role": role });
-            print_output(json, &out, || {
-                println!("updated role for {user_id} -> {role}")
-            })?;
-        }
-        UserAdminCommand::Delete { user_id } => {
-            sqlx::query(r#"DELETE FROM "user" WHERE id = $1"#)
-                .bind(&user_id)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": user_id });
-            print_output(json, &out, || println!("deleted user {user_id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_role(pool: &SqlitePool, command: RoleAdminCommand, json: bool) -> Result<()> {
-    match command {
-        RoleAdminCommand::Add {
-            org,
-            name,
-            position,
-            permissions,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let id = format!("role_{}", Uuid::now_v7().simple());
-            let perm_json = serde_json::to_string(&permissions)?;
-            sqlx::query(
-                "INSERT INTO organization_role (id, organization_id, role, permission, position) \
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(&id)
-            .bind(&org_id)
-            .bind(&name)
-            .bind(&perm_json)
-            .bind(position)
-            .execute(pool)
-            .await?;
-            let out = RoleSummary {
-                id,
-                organization_id: org_id,
-                name,
-                position,
-                permissions,
-            };
-            print_output(json, &out, || {
-                println!("added role {} ({})", out.name, out.id)
-            })?;
-        }
-        RoleAdminCommand::Delete { id } => {
-            sqlx::query("DELETE FROM organization_role WHERE id = $1")
-                .bind(&id)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "deleted": id });
-            print_output(json, &out, || println!("deleted role {id}"))?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn run_api_key(pool: &SqlitePool, command: ApiKeyAdminCommand, json: bool) -> Result<()> {
-    match command {
-        ApiKeyAdminCommand::Create {
-            org,
-            name,
-            scopes,
-            ttl_days,
-        } => {
-            let org_id = resolve_org_id(pool, &org).await?;
-            let id = Uuid::now_v7().to_string();
-            let secret = generate_secret_token("wk");
-            let prefix = secret.chars().take(12).collect::<String>();
-            let hashed = hash_token(&secret);
-            let scopes_json = serde_json::to_string(&scopes)?;
-            let expires_at = offset_rfc3339(ttl_days.max(1) * 86_400);
-            let row: ApiKeyRow = sqlx::query_as(
-                "INSERT INTO api_keys (id, organization_id, name, secret_prefix, hashed_secret, scopes, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                 RETURNING id, organization_id, name, COALESCE(secret_prefix, '') AS prefix, scopes, \
-                           expires_at, revoked_at, created_at",
-            )
-            .bind(&id)
-            .bind(&org_id)
-            .bind(&name)
-            .bind(&prefix)
-            .bind(&hashed)
-            .bind(&scopes_json)
-            .bind(&expires_at)
-            .fetch_one(pool)
-            .await?;
-            let row = row.into_summary()?;
-            let out = serde_json::json!({
-                "api_key": row,
-                "secret": secret,
-                "expires_at": row.expires_at,
-            });
-            print_output(json, &out, || {
-                println!("created api key {} ({})", row.name, row.id);
-                println!("secret={secret}");
-            })?;
-        }
-        ApiKeyAdminCommand::Revoke { id } => {
-            let now = now_rfc3339();
-            sqlx::query("UPDATE api_keys SET revoked_at = $2 WHERE id = $1")
-                .bind(id.to_string())
-                .bind(&now)
-                .execute(pool)
-                .await?;
-            let out = serde_json::json!({ "revoked": id });
-            print_output(json, &out, || println!("revoked api key {id}"))?;
-        }
-    }
-    Ok(())
+        organization_id: org_id,
+        common_name,
+        fingerprint,
+        status: "active".to_string(),
+        not_after,
+        issued_certs: 0,
+        created_at,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -2548,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn clap_parses_all_extended_admin_subcommands() {
+    fn clap_parses_local_admin_subcommands() {
         use crate::server::admin::AdminArgs;
         use clap::Parser;
 
@@ -2558,317 +1305,12 @@ mod tests {
             admin: AdminArgs,
         }
 
-        let id = "11111111-1111-7111-8111-000000000001";
         let cases: &[&[&str]] = &[
-            &["admin", "--json", "snapshot"],
-            &[
-                "admin",
-                "--json",
-                "org",
-                "create",
-                "--name",
-                "Home",
-                "--slug",
-                "home",
-                "--quick-enroll=false",
-            ],
-            &["admin", "--json", "device", "tag-add", "ep-1", "gpu"],
-            &["admin", "--json", "device", "tag-remove", "ep-1", "gpu"],
-            &[
-                "admin",
-                "--json",
-                "device",
-                "label-set",
-                "ep-1",
-                "tier",
-                "core",
-            ],
-            &["admin", "--json", "device", "label-delete", "ep-1", "tier"],
-            &[
-                "admin",
-                "--json",
-                "device",
-                "exit-node",
-                "ep-1",
-                "--enabled=true",
-            ],
-            &[
-                "admin",
-                "--json",
-                "device",
-                "exit-node",
-                "ep-1",
-                "--enabled=false",
-            ],
-            &[
-                "admin",
-                "--json",
-                "device",
-                "send-consent",
-                "ep-1",
-                "--mode",
-                "auto_accept",
-            ],
-            &[
-                "admin",
-                "--json",
-                "route",
-                "subnet-add",
-                "--network",
-                id,
-                "--endpoint",
-                "ep-1",
-                "--cidr",
-                "192.168.10.0/24",
-                "--description",
-                "lan",
-            ],
-            &["admin", "--json", "route", "subnet-delete", id],
-            &[
-                "admin",
-                "--json",
-                "route",
-                "hostname-add",
-                "--network",
-                id,
-                "--endpoint",
-                "ep-1",
-                "--hostname",
-                "nas.internal",
-                "--target-ip",
-                "10.70.0.10",
-            ],
-            &["admin", "--json", "route", "hostname-delete", id],
-            &[
-                "admin",
-                "--json",
-                "tunnel",
-                "create",
-                "--endpoint",
-                "ep-1",
-                "--local-port",
-                "8080",
-                "--protocol",
-                "https",
-                "--subdomain",
-                "app",
-                "--domain",
-                "warp.local",
-                "--edge",
-                id,
-                "--basic-auth-user",
-                "admin",
-            ],
-            &[
-                "admin",
-                "--json",
-                "tunnel",
-                "rule-add",
-                "--tunnel",
-                id,
-                "--kind",
-                "path",
-                "--match",
-                "/api/*",
-                "--target-port",
-                "9090",
-                "--strip-prefix",
-            ],
-            &["admin", "--json", "tunnel", "rule-delete", id],
-            &[
-                "admin",
-                "--json",
-                "serve",
-                "create",
-                "--endpoint",
-                "ep-1",
-                "--local-port",
-                "3000",
-                "--protocol",
-                "https",
-                "--hostname",
-                "metrics.internal",
-                "--access-mode",
-                "tags",
-                "--allowed-tag",
-                "infra",
-            ],
-            &["admin", "--json", "serve", "delete", id],
-            &["admin", "--json", "ssh", "kill", id],
-            &[
-                "admin",
-                "--json",
-                "ssh",
-                "policy-add",
-                "--org",
-                "org-1",
-                "--name",
-                "ops-ssh",
-                "--src",
-                "tag:ops",
-                "--dst",
-                "tag:infra",
-                "--action",
-                "allow",
-                "--user",
-                "root",
-                "--user",
-                "admin",
-                "--record",
-            ],
-            &["admin", "--json", "ssh", "policy-delete", id],
-            &[
-                "admin",
-                "--json",
-                "transfer",
-                "decide",
-                id,
-                "--decision",
-                "accept",
-            ],
-            &[
-                "admin",
-                "--json",
-                "domain",
-                "add",
-                "--org",
-                "org-1",
-                "--domain",
-                "apps.example.com",
-                "--tls-mode",
-                "acme_http01",
-                "--edge",
-                id,
-            ],
-            &["admin", "--json", "domain", "delete", id],
-            &["admin", "--json", "ca", "rotate", "--org", "org-1"],
-            &[
-                "admin",
-                "--json",
-                "policy",
-                "add",
-                "--org",
-                "org-1",
-                "--name",
-                "allow-https",
-                "--action",
-                "allow",
-                "--src",
-                "tag:infra",
-                "--dst",
-                "*",
-                "--protocol",
-                "tcp",
-                "--ports",
-                "443",
-                "--priority",
-                "50",
-                "--network",
-                id,
-            ],
-            &["admin", "--json", "policy", "delete", id],
-            &[
-                "admin",
-                "--json",
-                "posture",
-                "add",
-                "--org",
-                "org-1",
-                "--name",
-                "disk-enc",
-                "--expression",
-                "disk.encrypted == true",
-                "--enforcement",
-                "enforce",
-                "--remediation",
-                "enable LUKS",
-            ],
-            &["admin", "--json", "posture", "delete", id],
-            &[
-                "admin",
-                "--json",
-                "posture",
-                "enforcement",
-                "--mode",
-                "enforce",
-            ],
-            &[
-                "admin",
-                "--json",
-                "tag",
-                "add",
-                "--org",
-                "org-1",
-                "--name",
-                "infra",
-                "--description",
-                "core",
-                "--auto-approve",
-            ],
-            &["admin", "--json", "tag", "delete", id],
-            &[
-                "admin",
-                "--json",
-                "group",
-                "add",
-                "--org",
-                "org-1",
-                "--name",
-                "edge-pool",
-                "--description",
-                "ha",
-                "--endpoint",
-                "ep-1",
-                "--endpoint",
-                "ep-2",
-            ],
-            &["admin", "--json", "group", "delete", id],
-            &[
-                "admin",
-                "--json",
-                "user",
-                "invite",
-                "--name",
-                "Alice",
-                "--email",
-                "alice@example.com",
-                "--role",
-                "admin",
-            ],
-            &[
-                "admin", "--json", "user", "set-role", "usr-1", "--role", "owner",
-            ],
-            &["admin", "--json", "user", "delete", "usr-1"],
-            &[
-                "admin",
-                "--json",
-                "role",
-                "add",
-                "--org",
-                "org-1",
-                "--name",
-                "operator",
-                "--position",
-                "20",
-                "--permission",
-                "devices:read",
-            ],
-            &["admin", "--json", "role", "delete", "role-1"],
-            &[
-                "admin",
-                "--json",
-                "api-key",
-                "create",
-                "--org",
-                "org-1",
-                "--name",
-                "ci",
-                "--ttl-days",
-                "90",
-                "--scope",
-                "devices:read",
-            ],
-            &["admin", "--json", "api-key", "revoke", id],
+            &["admin", "db", "migrate"],
+            &["admin", "gen-key"],
+            &["admin", "gen-key", "--alg", "mldsa65"],
+            &["admin", "ca", "rotate", "--org", "org-1"],
+            &["admin", "check-config", "--file", "/tmp/warp.toml"],
         ];
         for argv in cases {
             TestCli::try_parse_from(*argv)

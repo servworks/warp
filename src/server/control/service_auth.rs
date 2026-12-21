@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-const HDR_TIMESTAMP: &str = "x-warp-timestamp";
-const HDR_NONCE: &str = "x-warp-nonce";
-const HDR_SIGNATURE: &str = "x-warp-signature";
+pub const HDR_TIMESTAMP: &str = "x-warp-timestamp";
+pub const HDR_NONCE: &str = "x-warp-nonce";
+pub const HDR_SIGNATURE: &str = "x-warp-signature";
 const MAX_SKEW: SignedDuration = SignedDuration::from_secs(60);
 const NONCE_TTL: SignedDuration = SignedDuration::from_mins(5);
 const MAX_SEEN_NONCES: usize = 50_000;

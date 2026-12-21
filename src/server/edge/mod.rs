@@ -46,9 +46,9 @@ pub enum EdgeCommand {
 pub struct RunArgs {
     #[arg(long, env = "CONTROL_PLANE_URL")]
     control_url: Option<String>,
-    /// Edge auth / registration token (Bearer)
-    #[arg(long, env = "WARP_EDGE_TOKEN")]
-    token: Option<String>,
+    /// Edge auth / registration token (Bearer; also accepts global --token)
+    #[arg(id = "edge_token", long = "edge-token", env = "WARP_EDGE_TOKEN")]
+    pub token: Option<String>,
     #[arg(long, env = "WARP_EDGE_HTTPS_BIND", default_value = "0.0.0.0:443")]
     https_bind: String,
     #[arg(long, env = "WARP_EDGE_CERT")]
@@ -107,8 +107,13 @@ pub struct RunArgs {
 pub struct RegisterArgs {
     #[arg(long, env = "CONTROL_PLANE_URL")]
     control_url: String,
-    #[arg(long, env = "WARP_EDGE_TOKEN")]
-    token: String,
+    /// Edge registration token (also accepts global --token)
+    #[arg(
+        id = "edge_register_token",
+        long = "edge-token",
+        env = "WARP_EDGE_TOKEN"
+    )]
+    pub token: Option<String>,
     #[arg(long, env = "WARP_EDGE_HTTPS_BIND", default_value = "0.0.0.0:443")]
     https_bind: String,
     #[arg(long, env = "WARP_EDGE_CERT")]
@@ -148,15 +153,36 @@ pub struct RegisterArgs {
     jwks_audience: Option<String>,
 }
 
+impl EdgeArgs {
+    pub fn apply_global_token(&mut self, token: Option<String>) {
+        match &mut self.command {
+            EdgeCommand::Run(a) => {
+                if a.token.is_none() {
+                    a.token = token;
+                }
+            }
+            EdgeCommand::Register(a) => {
+                if a.token.is_none() {
+                    a.token = token;
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_cli(cli: EdgeArgs) -> anyhow::Result<()> {
     init_logging(cli.json_logs);
 
     match cli.command {
         EdgeCommand::Run(args) => run(RunConfig::from_run(args)).await,
         EdgeCommand::Register(args) => {
+            let token = args
+                .token
+                .filter(|t| !t.trim().is_empty())
+                .context("edge registration token required (--token or WARP_EDGE_TOKEN)")?;
             run(RunConfig {
                 control_url: Some(args.control_url),
-                token: Some(args.token),
+                token: Some(token),
                 https_bind: args.https_bind,
                 cert: args.cert,
                 key: args.key,

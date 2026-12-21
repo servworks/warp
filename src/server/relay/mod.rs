@@ -28,9 +28,14 @@ pub enum RelayCommand {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Path to an iroh-relay-compatible TOML config
-    #[arg(long, short = 'c', env = "WARP_RELAY_CONFIG")]
-    config: Option<PathBuf>,
+    /// Path to an iroh-relay-compatible TOML config (also accepts global --config)
+    #[arg(
+        id = "relay_config",
+        long = "relay-config",
+        short = 'c',
+        env = "WARP_RELAY_CONFIG"
+    )]
+    pub config: Option<PathBuf>,
 
     /// HTTP bind address (plaintext / captive portal)
     #[arg(long, env = "WARP_RELAY_HTTP_BIND")]
@@ -64,9 +69,9 @@ pub struct RunArgs {
     #[arg(long, env = "WARP_CONTROL_URL")]
     control_url: Option<String>,
 
-    /// Relay registration token for the control plane
-    #[arg(long, env = "WARP_RELAY_TOKEN")]
-    token: Option<String>,
+    /// Relay registration token for the control plane (also accepts global --token)
+    #[arg(id = "relay_token", long = "relay-token", env = "WARP_RELAY_TOKEN")]
+    pub token: Option<String>,
 
     /// Public relay URL advertised to the control plane
     #[arg(long, env = "WARP_RELAY_URL")]
@@ -83,6 +88,21 @@ pub struct RunArgs {
     /// Plaintext / localhost development mode (like iroh-relay --dev)
     #[arg(long, default_value_t = false)]
     dev: bool,
+}
+
+impl RelayArgs {
+    pub fn apply_globals(&mut self, config: Option<PathBuf>, token: Option<String>) {
+        match &mut self.command {
+            RelayCommand::Run(a) => {
+                if a.config.is_none() {
+                    a.config = config;
+                }
+                if a.token.is_none() {
+                    a.token = token;
+                }
+            }
+        }
+    }
 }
 
 pub async fn run_cli(cli: RelayArgs) -> anyhow::Result<()> {

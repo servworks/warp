@@ -5,9 +5,11 @@ use crate::client::api::{
     WarpClient, format_api_error,
 };
 use crate::client::cli::state::{PersistedState, StatePaths};
-use crate::server::common::local_api::{ServeStartRequest, TunnelStartRequest};
+use crate::server::common::local_api::{ServeStartRequest, TunnelStartRequest, UpdateRequest};
 use anyhow::Context;
-use clap::Args;
+use clap::{Args, Subcommand};
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::json;
 
 use crate::client::cli::output::{self, Output};
 
@@ -16,8 +18,6 @@ pub struct StatusArgs {
     /// Include peer table
     #[arg(long)]
     pub peers: bool,
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
@@ -30,25 +30,21 @@ pub struct PingArgs {
     pub count: u32,
     #[arg(short = 'i', long, default_value_t = 1.0)]
     pub interval: f64,
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct DnsStatusArgs {
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    /// Path to warp.toml (defaults to state dir)
-    #[arg(long)]
-    pub config: Option<String>,
+    /// Path to warp.toml (defaults to state dir or global --config)
+    #[arg(long = "path")]
+    pub path: Option<String>,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
@@ -61,8 +57,6 @@ pub struct ReloadArgs {
 
 #[derive(Args, Debug)]
 pub struct RouteListArgs {
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
@@ -72,24 +66,42 @@ pub struct RouteAddArgs {
     pub cidr: String,
     #[arg(long)]
     pub description: Option<String>,
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct DiagArgs {
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct NetcheckArgs {
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct EventsArgs {
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Check for updates without applying
     #[arg(long)]
-    pub json: bool,
+    pub check: bool,
+    /// Force re-install even if already on latest
+    #[arg(long)]
+    pub force: bool,
+    /// Restart daemon after applying update
+    #[arg(long)]
+    pub restart: bool,
+    /// Target version to install
+    #[arg(long)]
+    pub version: Option<String>,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
@@ -157,9 +169,13 @@ pub async fn ensure_daemon_running(
     ipc_or_err(state_dir).await
 }
 
-pub async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let paths = StatePaths::resolve(args.state_dir.as_deref());
+pub async fn run_status(
+    args: StatusArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let paths = StatePaths::resolve(args.state_dir.as_deref().or(state_dir));
     let service = crate::client::service::probe();
     let client = WarpClient::connect();
     let daemon_up = crate::client::api::endpoint_reachable(client.path()).await;
@@ -646,9 +662,13 @@ async fn fetch_peers_by_network(
     Ok(out)
 }
 
-pub async fn run_ping(args: PingArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_ping(
+    args: PingArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let interval_ms = (args.interval * 1000.0).max(50.0) as u64;
 
     if !out.json {
@@ -711,9 +731,13 @@ pub async fn run_ping(args: PingArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run_dns_status(args: DnsStatusArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_dns_status(
+    args: DnsStatusArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let info = client.dns().await?;
     if out.json {
         return out.print_json(&info);
@@ -747,29 +771,113 @@ pub async fn run_dns_status(args: DnsStatusArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run_validate(args: ValidateArgs) -> anyhow::Result<()> {
+pub async fn run_validate(
+    args: ValidateArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     use crate::server::common::local_api::ValidateConfigRequest;
 
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
+    let path = args
+        .path
+        .or_else(|| global.config.as_ref().map(|p| p.display().to_string()));
     let body = ValidateConfigRequest {
-        path: args.config,
+        path,
         contents: None,
     };
     let resp = client.validate_config(&body).await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
-pub async fn run_reload(args: ReloadArgs) -> anyhow::Result<()> {
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_reload(
+    args: ReloadArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let resp = client.reload().await?;
-    println!("{}", resp.message);
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
+}
+
+pub async fn run_events(
+    args: EventsArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
+    let mut collected = Vec::new();
+    client
+        .events(|ev| {
+            if global.is_json() {
+                collected.push(serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null));
+            } else {
+                println!("{}", serde_json::to_string(&ev).unwrap_or_default());
+            }
+            Ok(())
+        })
+        .await?;
+    if global.is_json() {
+        emit_output(global, &json!({ "events": collected }), |_| {})?;
+    }
     Ok(())
 }
 
-pub async fn run_route_list(args: RouteListArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_update(
+    args: UpdateArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
+    let status = if args.check {
+        client.update_check().await?
+    } else {
+        client
+            .update(&UpdateRequest {
+                force: args.force,
+                restart: args.restart,
+                version: args.version,
+            })
+            .await?
+    };
+    emit_output(global, &status, |fmt| {
+        print_kv(
+            &[
+                ("Phase", format!("{:?}", status.phase)),
+                ("Current", status.current_version.clone()),
+                (
+                    "Available",
+                    status
+                        .available_version
+                        .clone()
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                ("Error", status.error.clone().unwrap_or_else(|| "-".into())),
+            ],
+            fmt,
+        );
+    })
+}
+
+pub async fn run_route_list(
+    args: RouteListArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let info = client.routes_list(None).await?;
     if out.json {
         return out.print_json(&info);
@@ -839,9 +947,13 @@ pub async fn run_route_list(args: RouteListArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run_route_add(args: RouteAddArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_route_add(
+    args: RouteAddArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let resp = client.routes_add(args.cidr, args.description).await?;
     if out.json {
         out.print_json(&serde_json::json!({ "cidr": resp.cidr, "status": "accepted" }))?;
@@ -855,9 +967,13 @@ pub async fn run_route_add(args: RouteAddArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run_diag(args: DiagArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_diag(
+    args: DiagArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let info = client.diag().await?;
     if out.json {
         return out.print_json(&info);
@@ -897,9 +1013,13 @@ pub async fn run_diag(args: DiagArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run_netcheck(args: NetcheckArgs) -> anyhow::Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(args.state_dir.as_deref()).await?;
+pub async fn run_netcheck(
+    args: NetcheckArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    let out = Output::new(global.is_json());
+    let client = ipc_or_err(args.state_dir.as_deref().or(state_dir)).await?;
     let info = client.netcheck().await?;
     if out.json {
         return out.print_json(&info);
@@ -922,65 +1042,51 @@ pub async fn run_netcheck(args: NetcheckArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Args, Debug)]
-pub struct ServeArgs {
-    #[command(subcommand)]
-    pub command: Option<ServeSubcommand>,
-    /// Local port to expose (when starting without a subcommand)
-    pub port: Option<u16>,
-    #[arg(long, default_value = "tcp")]
-    pub protocol: String,
-    /// Allow peers with this tag (`tag:frontend` or `frontend`). Repeatable.
-    #[arg(long = "allow", value_name = "SELECTOR")]
-    pub allow: Vec<String>,
-    #[arg(long)]
-    pub json: bool,
-    #[arg(long, env = "WARP_STATE_DIR")]
-    pub state_dir: Option<String>,
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum ServeSubcommand {
+#[derive(Subcommand, Debug)]
+pub enum ShareCommand {
+    /// Start sharing a local port over the private mesh
+    Start {
+        port: u16,
+        #[arg(long, default_value = "tcp")]
+        protocol: String,
+        /// Allow peers with this tag (`tag:frontend` or `frontend`). Repeatable.
+        #[arg(long = "allow", value_name = "SELECTOR")]
+        allow: Vec<String>,
+        #[arg(long, env = "WARP_STATE_DIR")]
+        state_dir: Option<String>,
+    },
     /// List active serves
     Status {
-        #[arg(long)]
-        json: bool,
         #[arg(long, env = "WARP_STATE_DIR")]
         state_dir: Option<String>,
     },
     /// Stop and remove a serve
     Off {
         port: u16,
-        #[arg(long)]
-        json: bool,
         #[arg(long, env = "WARP_STATE_DIR")]
         state_dir: Option<String>,
     },
 }
 
-pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
-    match args.command {
-        Some(ServeSubcommand::Status { json, state_dir }) => {
-            run_serve_status(json, state_dir.as_deref()).await
-        }
-        Some(ServeSubcommand::Off {
+pub async fn run_share(
+    cmd: ShareCommand,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    match cmd {
+        ShareCommand::Start {
             port,
-            json,
-            state_dir,
-        }) => run_serve_off(port, json, state_dir.as_deref()).await,
-        None => {
-            let port = args
-                .port
-                .context("usage: warp serve <port> | warp serve status | warp serve off <port>")?;
-            run_serve_start(
-                port,
-                &args.protocol,
-                &args.allow,
-                args.json,
-                args.state_dir.as_deref(),
-            )
-            .await
+            protocol,
+            allow,
+            state_dir: sd,
+        } => run_serve_start(port, &protocol, &allow, global, sd.as_deref().or(state_dir)).await,
+        ShareCommand::Status { state_dir: sd } => {
+            run_serve_status(global, sd.as_deref().or(state_dir)).await
         }
+        ShareCommand::Off {
+            port,
+            state_dir: sd,
+        } => run_serve_off(port, global, sd.as_deref().or(state_dir)).await,
     }
 }
 
@@ -988,10 +1094,9 @@ async fn run_serve_start(
     port: u16,
     protocol: &str,
     allow: &[String],
-    json: bool,
+    global: &GlobalArgs,
     state_dir: Option<&str>,
 ) -> anyhow::Result<()> {
-    let out = Output::new(json);
     let mut allowed_tags = Vec::new();
     let mut allowed_endpoint_ids = Vec::new();
     for raw in allow {
@@ -1024,125 +1129,114 @@ async fn run_serve_start(
         allowed_endpoint_ids,
     };
     let info = client.serves_start(&body).await?;
-    if out.json {
-        return out.print_json(&info);
-    }
-    out.writeln(format!(
-        "{} Serve active at {}",
-        out.green("✓"),
-        out.cyan(&info.url)
-    ));
-    Ok(())
+    emit_output(global, &info, |fmt| {
+        print_kv(
+            &[
+                ("URL", info.url.clone()),
+                ("Protocol", info.protocol.clone()),
+                ("Status", info.status.clone()),
+            ],
+            fmt,
+        );
+    })
 }
 
-async fn run_serve_status(json: bool, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let out = Output::new(json);
+async fn run_serve_status(global: &GlobalArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client.serves_list().await?;
     let serves = resp.serves;
-    if out.json {
-        return out.print_json(&serves);
-    }
-    if serves.is_empty() {
-        out.writeln(out.dim("No active serves."));
-        return Ok(());
-    }
-    for s in serves {
-        out.writeln(format!(
-            "{}  {}  {}  {}",
-            out.online_dot(s.status == "active"),
-            out.cyan(&s.url),
-            s.protocol,
-            out.dim(&s.status)
-        ));
-    }
-    Ok(())
+    emit_output(global, &serves, |fmt| {
+        if serves.is_empty() {
+            println!("No active serves.");
+            return;
+        }
+        let mut t = Table::new(&["URL", "PROTOCOL", "STATUS"]);
+        for s in &serves {
+            t.row([s.url.as_str(), s.protocol.as_str(), s.status.as_str()]);
+        }
+        t.print(fmt);
+    })
 }
 
-async fn run_serve_off(port: u16, json: bool, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let out = Output::new(json);
+async fn run_serve_off(
+    port: u16,
+    global: &GlobalArgs,
+    state_dir: Option<&str>,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let info = client.serves_off(port).await?;
-    if out.json {
-        return out.print_json(&info);
-    }
-    out.writeln(format!("{} Removed serve on port {port}", out.green("✓")));
-    let _ = info;
-    Ok(())
+    emit_output(global, &info, |fmt| {
+        print_kv(&[("Removed serve", format!("port {port}"))], fmt);
+    })
 }
 
 // ---------- tunnel ----------
 
-#[derive(clap::Args, Debug)]
-pub struct TunnelArgs {
-    #[command(subcommand)]
-    pub command: Option<TunnelSubcommand>,
-    /// Local port to expose publicly (when starting without a subcommand)
-    pub port: Option<u16>,
-    #[arg(long, default_value = "https")]
-    pub protocol: String,
-    /// Edge id, name, or omit for auto
-    #[arg(long)]
-    pub edge: Option<String>,
-    #[arg(long)]
-    pub subdomain: Option<String>,
-    /// Capture HTTP traffic and open a local inspector UI
-    #[arg(long)]
-    pub inspect: bool,
-    /// Inspector bind address (default `127.0.0.1:4040`)
-    #[arg(long)]
-    pub inspect_addr: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-    #[arg(long, env = "WARP_STATE_DIR")]
-    pub state_dir: Option<String>,
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum TunnelSubcommand {
+#[derive(Subcommand, Debug)]
+pub enum MeshTunnelCommand {
+    /// Start exposing a local port publicly through a Warp edge
+    Start {
+        port: u16,
+        #[arg(long, default_value = "https")]
+        protocol: String,
+        #[arg(long)]
+        edge: Option<String>,
+        #[arg(long)]
+        subdomain: Option<String>,
+        #[arg(long)]
+        inspect: bool,
+        #[arg(long)]
+        inspect_addr: Option<String>,
+        #[arg(long, env = "WARP_STATE_DIR")]
+        state_dir: Option<String>,
+    },
     /// List active tunnels
     Status {
-        #[arg(long)]
-        json: bool,
         #[arg(long, env = "WARP_STATE_DIR")]
         state_dir: Option<String>,
     },
     /// Stop a public tunnel
     Off {
         port: u16,
-        #[arg(long)]
-        json: bool,
         #[arg(long, env = "WARP_STATE_DIR")]
         state_dir: Option<String>,
     },
 }
 
-pub async fn run_tunnel(args: TunnelArgs) -> anyhow::Result<()> {
-    match args.command {
-        Some(TunnelSubcommand::Status { json, state_dir }) => {
-            run_tunnel_status(json, state_dir.as_deref()).await
-        }
-        Some(TunnelSubcommand::Off {
+pub async fn run_mesh_tunnel(
+    cmd: MeshTunnelCommand,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    match cmd {
+        MeshTunnelCommand::Start {
             port,
-            json,
-            state_dir,
-        }) => run_tunnel_off(port, json, state_dir.as_deref()).await,
-        None => {
-            let port = args.port.context(
-                "usage: warp tunnel <port> | warp tunnel status | warp tunnel off <port>",
-            )?;
+            protocol,
+            edge,
+            subdomain,
+            inspect,
+            inspect_addr,
+            state_dir: sd,
+        } => {
             run_tunnel_start(
                 port,
-                &args.protocol,
-                args.edge.as_deref(),
-                args.subdomain.as_deref(),
-                args.inspect,
-                args.inspect_addr.as_deref(),
-                args.json,
-                args.state_dir.as_deref(),
+                &protocol,
+                edge.as_deref(),
+                subdomain.as_deref(),
+                inspect,
+                inspect_addr.as_deref(),
+                global,
+                sd.as_deref().or(state_dir),
             )
             .await
         }
+        MeshTunnelCommand::Status { state_dir: sd } => {
+            run_tunnel_status(global, sd.as_deref().or(state_dir)).await
+        }
+        MeshTunnelCommand::Off {
+            port,
+            state_dir: sd,
+        } => run_tunnel_off(port, global, sd.as_deref().or(state_dir)).await,
     }
 }
 
@@ -1154,10 +1248,10 @@ async fn run_tunnel_start(
     subdomain: Option<&str>,
     inspect: bool,
     inspect_addr: Option<&str>,
-    json: bool,
+    global: &GlobalArgs,
     state_dir: Option<&str>,
 ) -> anyhow::Result<()> {
-    let out = Output::new(json);
+    let out = Output::new(global.is_json());
     if inspect && protocol != "https" && protocol != "http" {
         anyhow::bail!("--inspect requires --protocol https (or http in Direct mode)");
     }
@@ -1296,41 +1390,38 @@ fn truncate_path(path: &str, max: usize) -> String {
     s
 }
 
-async fn run_tunnel_status(json: bool, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let out = Output::new(json);
+async fn run_tunnel_status(global: &GlobalArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client.tunnels_list().await?;
     let tunnels = resp.tunnels;
-    if out.json {
-        return out.print_json(&tunnels);
-    }
-    if tunnels.is_empty() {
-        out.writeln(out.dim("No active tunnels."));
-        return Ok(());
-    }
-    for t in tunnels {
-        out.writeln(format!(
-            "{}  {}  :{}  {}  {}",
-            out.online_dot(t.status == "active"),
-            out.cyan(&t.public_url),
-            t.port,
-            t.protocol,
-            out.dim(&t.status)
-        ));
-    }
-    Ok(())
+    emit_output(global, &tunnels, |fmt| {
+        if tunnels.is_empty() {
+            println!("No active tunnels.");
+            return;
+        }
+        let mut t = Table::new(&["URL", "PORT", "PROTOCOL", "STATUS"]);
+        for item in &tunnels {
+            t.row([
+                item.public_url.as_str(),
+                &item.port.to_string(),
+                item.protocol.as_str(),
+                item.status.as_str(),
+            ]);
+        }
+        t.print(fmt);
+    })
 }
 
-async fn run_tunnel_off(port: u16, json: bool, state_dir: Option<&str>) -> anyhow::Result<()> {
-    let out = Output::new(json);
+async fn run_tunnel_off(
+    port: u16,
+    global: &GlobalArgs,
+    state_dir: Option<&str>,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let info = client.tunnels_off(port).await?;
-    if out.json {
-        return out.print_json(&info);
-    }
-    out.writeln(format!("{} Stopped tunnel on port {port}", out.green("✓")));
-    let _ = info;
-    Ok(())
+    emit_output(global, &info, |fmt| {
+        print_kv(&[("Stopped tunnel", format!("port {port}"))], fmt);
+    })
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1357,16 +1448,26 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
-pub async fn run_up(state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn run_up(state_dir: Option<&str>, global: &GlobalArgs) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client.data_plane_up().await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
-pub async fn run_down(state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn run_down(state_dir: Option<&str>, global: &GlobalArgs) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client.data_plane_down().await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }

@@ -4,48 +4,14 @@ use crate::client::api::{PeerSummary, WarpClient};
 use crate::client::cli::state::{StatePaths, known_hosts_path};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
-#[derive(Args, Debug)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct SshArgs {
-    #[command(subcommand)]
-    pub command: Option<SshSubcommand>,
-    /// Target hostname, mesh IP, or endpoint id (when not using a subcommand)
-    pub target: Option<String>,
-    /// Remote user (default: local username)
-    #[arg(short = 'u', long)]
-    pub user: Option<String>,
-    /// Command to run non-interactively (after `--`)
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub command_args: Vec<String>,
-    #[arg(long, env = "WARP_STATE_DIR")]
-    pub state_dir: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct SshKeyscanArgs {
-    /// Targets (hostname, mesh IP, or endpoint id). Empty = all peers with a host key.
-    pub targets: Vec<String>,
-    /// Also write entries into the Warp known_hosts file
-    #[arg(short = 'f', long)]
-    pub write: bool,
-    #[arg(long, env = "WARP_STATE_DIR")]
-    pub state_dir: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct SshProxyArgs {
-    /// Hostname, mesh IP, or `*.warp` name (OpenSSH `%h`)
-    pub host: String,
-    /// TCP port (OpenSSH `%p`, usually 22)
-    pub port: u16,
-    #[arg(long, env = "WARP_STATE_DIR")]
-    pub state_dir: Option<String>,
-}
-
 #[derive(Subcommand, Debug)]
-pub enum SshSubcommand {
+pub enum MeshSshCommand {
+    /// Connect to a mesh peer over SSH
+    Connect(SshConnectArgs),
     /// List SSH sessions visible on this network
     Sessions {
         #[arg(long, default_value_t = 50)]
@@ -76,31 +42,101 @@ pub enum SshSubcommand {
         #[arg(long, env = "WARP_STATE_DIR")]
         state_dir: Option<String>,
     },
+    /// Scan peer SSH host keys
+    Keyscan(SshKeyscanArgs),
+    /// OpenSSH ProxyCommand helper
+    Proxy(SshProxyArgs),
 }
 
-pub async fn run_ssh(args: SshArgs) -> anyhow::Result<()> {
-    match args.command {
-        Some(SshSubcommand::Sessions {
+#[derive(Args, Debug)]
+pub struct SshConnectArgs {
+    /// Target hostname, mesh IP, or endpoint id
+    pub target: String,
+    /// Remote user (default: local username)
+    #[arg(short = 'u', long)]
+    pub user: Option<String>,
+    /// Command to run non-interactively (after `--`)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command_args: Vec<String>,
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SshKeyscanArgs {
+    /// Targets (hostname, mesh IP, or endpoint id). Empty = all peers with a host key.
+    pub targets: Vec<String>,
+    /// Also write entries into the Warp known_hosts file
+    #[arg(short = 'w', long)]
+    pub write: bool,
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SshProxyArgs {
+    /// Hostname, mesh IP, or `*.warp` name (OpenSSH `%h`)
+    pub host: String,
+    /// TCP port (OpenSSH `%p`, usually 22)
+    pub port: u16,
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
+}
+
+pub async fn run_mesh_ssh(
+    command: MeshSshCommand,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    match command {
+        MeshSshCommand::Connect(a) => {
+            run_connect(
+                a.target,
+                a.user,
+                a.command_args,
+                a.state_dir.or_else(|| state_dir.map(str::to_string)),
+            )
+            .await
+        }
+        MeshSshCommand::Sessions {
             limit,
             status,
-            state_dir,
-        }) => run_sessions(limit, status, state_dir.or(args.state_dir)).await,
-        Some(SshSubcommand::Recordings { limit, state_dir }) => {
-            run_recordings(limit, state_dir.or(args.state_dir)).await
+            state_dir: sd,
+        } => {
+            run_sessions(
+                limit,
+                status,
+                sd.or_else(|| state_dir.map(str::to_string)),
+                global,
+            )
+            .await
         }
-        Some(SshSubcommand::Play {
+        MeshSshCommand::Recordings {
+            limit,
+            state_dir: sd,
+        } => run_recordings(limit, sd.or_else(|| state_dir.map(str::to_string)), global).await,
+        MeshSshCommand::Play {
             session_id,
-            state_dir,
-        }) => run_play(session_id, state_dir.or(args.state_dir)).await,
-        Some(SshSubcommand::Config { path, state_dir }) => {
-            run_ssh_config(path, state_dir.or(args.state_dir)).await
+            state_dir: sd,
+        } => {
+            run_play(
+                session_id,
+                sd.or_else(|| state_dir.map(str::to_string)),
+                global,
+            )
+            .await
         }
-        None => {
-            let target = args.target.context(
-                "missing target - usage: warp ssh <target> | sessions | recordings | play <id> | config",
-            )?;
-            run_connect(target, args.user, args.command_args, args.state_dir).await
+        MeshSshCommand::Config {
+            path,
+            state_dir: sd,
+        } => run_ssh_config(path, sd.or_else(|| state_dir.map(str::to_string)), global).await,
+        MeshSshCommand::Keyscan(mut a) => {
+            if a.state_dir.is_none() {
+                a.state_dir = state_dir.map(str::to_string);
+            }
+            run_ssh_keyscan(a, global).await
         }
+        MeshSshCommand::Proxy(a) => run_ssh_proxy(a).await,
     }
 }
 
@@ -108,61 +144,86 @@ async fn run_sessions(
     limit: u32,
     status: Option<String>,
     state_dir: Option<String>,
+    global: &GlobalArgs,
 ) -> anyhow::Result<()> {
     let client = crate::client::cli::cmds::ipc_or_err(state_dir.as_deref()).await?;
     let resp = client.ssh_sessions(limit, status.as_deref()).await?;
     let sessions = resp.sessions;
-    if sessions.is_empty() {
-        println!("No SSH sessions.");
-        return Ok(());
-    }
-    println!(
-        "{:<38} {:<18} {:<18} {:<10} {:<8} STARTED",
-        "SESSION", "FROM", "TO", "USER", "STATUS"
-    );
-    for s in sessions {
-        let from = s
-            .src_hostname
-            .unwrap_or_else(|| short_id(&s.src_endpoint_id));
-        let to = s
-            .dst_hostname
-            .unwrap_or_else(|| short_id(&s.dst_endpoint_id));
-        println!(
-            "{:<38} {:<18} {:<18} {:<10} {:<8} {}",
-            s.id, from, to, s.target_user, s.status, s.started_at
-        );
-    }
-    Ok(())
+    emit_output(global, &sessions, |fmt| {
+        if sessions.is_empty() {
+            println!("No SSH sessions.");
+            return;
+        }
+        let mut t = Table::new(&["SESSION", "FROM", "TO", "USER", "STATUS", "STARTED"]);
+        for s in &sessions {
+            let from = s
+                .src_hostname
+                .clone()
+                .unwrap_or_else(|| short_id(&s.src_endpoint_id));
+            let to = s
+                .dst_hostname
+                .clone()
+                .unwrap_or_else(|| short_id(&s.dst_endpoint_id));
+            t.row([
+                s.id.as_str(),
+                from.as_str(),
+                to.as_str(),
+                s.target_user.as_str(),
+                s.status.as_str(),
+                s.started_at.as_str(),
+            ]);
+        }
+        t.print(fmt);
+    })
 }
 
-async fn run_recordings(limit: u32, state_dir: Option<String>) -> anyhow::Result<()> {
+async fn run_recordings(
+    limit: u32,
+    state_dir: Option<String>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = crate::client::cli::cmds::ipc_or_err(state_dir.as_deref()).await?;
     let resp = client.ssh_recordings(limit).await?;
     let recordings = resp.recordings;
-    if recordings.is_empty() {
-        println!("No recordings.");
-        return Ok(());
-    }
-    println!(
-        "{:<38} {:<12} {:<18} {:>10} CREATED",
-        "SESSION", "USER", "MACHINE", "BYTES"
-    );
-    for r in recordings {
-        let machine = r.dst_hostname.unwrap_or_else(|| short_id(&r.session_id));
-        let user = r.target_user.unwrap_or_else(|| "-".into());
-        println!(
-            "{:<38} {:<12} {:<18} {:>10} {}",
-            r.session_id, user, machine, r.byte_size, r.created_at
-        );
-    }
-    Ok(())
+    emit_output(global, &recordings, |fmt| {
+        if recordings.is_empty() {
+            println!("No recordings.");
+            return;
+        }
+        let mut t = Table::new(&["SESSION", "USER", "MACHINE", "BYTES", "CREATED"]);
+        for r in &recordings {
+            let machine = r
+                .dst_hostname
+                .clone()
+                .unwrap_or_else(|| short_id(&r.session_id));
+            let user = r.target_user.as_deref().unwrap_or("-");
+            t.row([
+                r.session_id.as_str(),
+                user,
+                machine.as_str(),
+                &r.byte_size.to_string(),
+                r.created_at.as_str(),
+            ]);
+        }
+        t.print(fmt);
+    })
 }
 
-async fn run_play(session_id: String, state_dir: Option<String>) -> anyhow::Result<()> {
+async fn run_play(
+    session_id: String,
+    state_dir: Option<String>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = crate::client::cli::cmds::ipc_or_err(state_dir.as_deref()).await?;
     let resp = client.ssh_cast(&session_id).await?;
-    let cast = resp.cast_text;
-    play_cast(&cast).await
+    if global.is_json() {
+        return emit_output(
+            global,
+            &json!({ "session_id": session_id, "cast_text": resp.cast_text }),
+            |_| {},
+        );
+    }
+    play_cast(&resp.cast_text).await
 }
 
 async fn play_cast(cast_text: &str) -> anyhow::Result<()> {
@@ -225,11 +286,17 @@ async fn run_connect(
     let (user_from_target, target) = split_user_host(&target);
     let host = args_target_for_ssh(&target);
     let user = user.or(user_from_target).unwrap_or_else(local_username);
-    let _ = run_ssh_keyscan(SshKeyscanArgs {
-        targets: vec![target.clone()],
-        write: true,
-        state_dir: state_dir.clone(),
-    })
+    let _ = run_ssh_keyscan(
+        SshKeyscanArgs {
+            targets: vec![target.clone()],
+            write: true,
+            state_dir: state_dir.clone(),
+        },
+        &GlobalArgs {
+            quiet: true,
+            ..Default::default()
+        },
+    )
     .await;
     let proxy = proxy_command_string(state_dir.as_deref())?;
 
@@ -412,7 +479,11 @@ fn ssh_connect_error(addr: &str, error: &std::io::Error) -> String {
 const SSH_CONFIG_BEGIN: &str = "# BEGIN WARP";
 const SSH_CONFIG_END: &str = "# END WARP";
 
-async fn run_ssh_config(path: Option<String>, state_dir: Option<String>) -> anyhow::Result<()> {
+async fn run_ssh_config(
+    path: Option<String>,
+    state_dir: Option<String>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(state_dir.as_deref());
     let known_hosts = known_hosts_path(&paths.dir);
     if let Some(parent) = known_hosts.parent() {
@@ -437,15 +508,25 @@ async fn run_ssh_config(path: Option<String>, state_dir: Option<String>) -> anyh
     let updated = upsert_marked_block(&existing, SSH_CONFIG_BEGIN, SSH_CONFIG_END, &block);
     crate::server::common::persistence::atomic_write(&config_path, updated)
         .with_context(|| format!("write {}", config_path.display()))?;
-    println!("Wrote Warp SSH config block to {}", config_path.display());
-    println!("You can now: ssh user@hostname.warp");
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "config_path": config_path.display().to_string(), "ok": true }),
+        |fmt| {
+            print_kv(
+                &[
+                    ("Config", config_path.display().to_string()),
+                    ("Usage", "ssh user@hostname.warp".into()),
+                ],
+                fmt,
+            );
+        },
+    )
 }
 
 fn proxy_command_string(state_dir: Option<&str>) -> anyhow::Result<String> {
     let exe = std::env::current_exe().context("resolve warp binary path")?;
     let exe = exe.display().to_string().replace('\\', "/");
-    let mut cmd = format!("\"{exe}\" ssh-proxy %h %p");
+    let mut cmd = format!("\"{exe}\" mesh ssh proxy %h %p");
     if let Some(dir) = state_dir.filter(|d| !d.is_empty()) {
         let dir = dir.replace('\\', "/");
         cmd.push_str(&format!(" --state-dir \"{dir}\""));
@@ -589,7 +670,7 @@ fn local_username() -> String {
     }
 }
 
-pub async fn run_ssh_keyscan(args: SshKeyscanArgs) -> anyhow::Result<()> {
+pub async fn run_ssh_keyscan(args: SshKeyscanArgs, global: &GlobalArgs) -> anyhow::Result<()> {
     let paths = StatePaths::resolve(args.state_dir.as_deref());
     let client = crate::client::cli::cmds::ipc_or_err(args.state_dir.as_deref()).await?;
     let peers = all_peers(&client).await?;
@@ -627,34 +708,34 @@ pub async fn run_ssh_keyscan(args: SshKeyscanArgs) -> anyhow::Result<()> {
     }
 
     let mut entries = Vec::new();
+    let mut lines = Vec::new();
     for p in &selected {
         let Some(key) = p.ssh_host_key.as_deref().filter(|k| !k.trim().is_empty()) else {
-            eprintln!("# {target}: no host key advertised", target = p.hostname);
             continue;
         };
         let fqdn = format!("{}.{}", p.hostname, suffix.trim_matches('.'));
         let hosts = [p.ip.as_str(), p.hostname.as_str(), fqdn.as_str()];
         if let Some(line) = crate::client::cli::known_hosts::known_hosts_line(&hosts, key) {
-            println!("{line}");
+            lines.push(line);
             entries.push((hosts.map(|s| s.to_string()), key.to_string()));
         }
     }
 
     if args.write {
-        for (hosts, key) in entries {
+        for (hosts, key) in &entries {
             let host_refs: Vec<&str> = hosts.iter().map(|s| s.as_str()).collect();
-            crate::client::cli::known_hosts::upsert_known_hosts_entry(
-                &paths.dir, &host_refs, &key,
-            )?;
+            crate::client::cli::known_hosts::upsert_known_hosts_entry(&paths.dir, &host_refs, key)?;
         }
-        eprintln!(
-            "# wrote {} entr{} to {}",
-            selected.len(),
-            if selected.len() == 1 { "y" } else { "ies" },
-            known_hosts_path(&paths.dir).display()
-        );
     }
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "entries": lines, "written": args.write }),
+        |_| {
+            for line in &lines {
+                println!("{line}");
+            }
+        },
+    )
 }
 
 #[cfg(test)]

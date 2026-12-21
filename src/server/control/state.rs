@@ -26,6 +26,7 @@ pub struct AppState {
     pub audit: AuditEmitter,
     pub s3: Option<Arc<S3Client>>,
     pub tls: Option<TlsConfig>,
+    pub audit_hmac_key: Option<Vec<u8>>,
 }
 
 impl AppState {
@@ -52,7 +53,13 @@ impl AppState {
             audit,
             s3: None,
             tls: None,
+            audit_hmac_key: None,
         }
+    }
+
+    pub fn with_audit_hmac_key(mut self, key: Vec<u8>) -> Self {
+        self.audit_hmac_key = Some(key);
+        self
     }
 
     pub fn with_s3(mut self, s3: Option<Arc<S3Client>>) -> Self {

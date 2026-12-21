@@ -1,38 +1,24 @@
-//! `warp send` CLI - P2P file transfer over the mesh.
+//! `warp mesh send` CLI - P2P file transfer over the mesh.
 
 use crate::client::api::WarpClient;
 use crate::server::common::local_api::{
     SendConfigInfo, SendFileRequest, SendSetConfigRequest, TransferInfo,
 };
-use anyhow::Context;
 use clap::{Args, Subcommand};
-
-use crate::client::cli::output::Output;
-
-#[derive(Args, Debug)]
-pub struct SendArgs {
-    #[command(subcommand)]
-    pub command: Option<SendCommand>,
-    /// Path to send (when not using a subcommand).
-    pub path: Option<String>,
-    /// Target hostname, mesh IP, endpoint id, or `tag:name`.
-    pub target: Option<String>,
-    #[arg(short, long)]
-    pub message: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-    #[arg(long, env = "WARP_STATE_DIR")]
-    pub state_dir: Option<String>,
-}
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::json;
 
 #[derive(Subcommand, Debug)]
 pub enum SendCommand {
+    /// Send a file or directory to a peer
+    File(SendFileArgs),
     /// Accept a pending inbound offer
     Accept(TransferIdArgs),
     /// Reject a pending inbound offer
     Reject(RejectArgs),
     /// List active / pending transfers
-    List(ListArgs),
+    #[command(alias = "list")]
+    Ls(ListArgs),
     /// Completed / failed / rejected history
     History(ListArgs),
     /// Show or update consent mode and inbox path
@@ -40,10 +26,20 @@ pub enum SendCommand {
 }
 
 #[derive(Args, Debug)]
+pub struct SendFileArgs {
+    /// Path to send
+    pub path: String,
+    /// Target hostname, mesh IP, endpoint id, or `tag:name`
+    pub target: String,
+    #[arg(short, long)]
+    pub message: Option<String>,
+    #[arg(long, env = "WARP_STATE_DIR")]
+    pub state_dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct TransferIdArgs {
     pub transfer_id: String,
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
@@ -53,16 +49,12 @@ pub struct RejectArgs {
     pub transfer_id: String,
     #[arg(long)]
     pub reason: Option<String>,
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct ListArgs {
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
@@ -76,42 +68,55 @@ pub struct ConfigArgs {
     pub inbox: Option<String>,
     #[arg(long)]
     pub pin_blobs: Option<bool>,
-    #[arg(long)]
-    pub json: bool,
     #[arg(long, env = "WARP_STATE_DIR")]
     pub state_dir: Option<String>,
 }
 
-pub async fn run(args: SendArgs) -> anyhow::Result<()> {
-    match args.command {
-        Some(SendCommand::Accept(a)) => {
-            let out = Output::new(a.json);
-            let client = api_client(&a.state_dir).await?;
+pub async fn run(
+    command: SendCommand,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
+    match command {
+        SendCommand::File(a) => {
+            let client = api_client(a.state_dir.as_deref().or(state_dir)).await?;
+            let body = SendFileRequest {
+                path: a.path,
+                target: a.target,
+                message: a.message,
+            };
+            let resp = client.transfers_send(&body).await?;
+            print_transfers(global, &resp.transfers)?;
+        }
+        SendCommand::Accept(a) => {
+            let client = api_client(a.state_dir.as_deref().or(state_dir)).await?;
             let transfer = client.transfers_accept(&a.transfer_id).await?;
-            print_transfer(&out, &transfer)?;
+            print_transfer(global, &transfer)?;
         }
-        Some(SendCommand::Reject(a)) => {
-            let out = Output::new(a.json);
-            let client = api_client(&a.state_dir).await?;
+        SendCommand::Reject(a) => {
+            let client = api_client(a.state_dir.as_deref().or(state_dir)).await?;
             let resp = client.transfers_reject(&a.transfer_id, a.reason).await?;
-            println!("{}", resp.message);
-            let _ = out;
+            let out = json!({
+                "transfer_id": a.transfer_id,
+                "rejected": true,
+                "message": resp.message,
+            });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Status", resp.message.clone())], fmt);
+            })?;
         }
-        Some(SendCommand::List(a)) => {
-            let out = Output::new(a.json);
-            let client = api_client(&a.state_dir).await?;
+        SendCommand::Ls(a) => {
+            let client = api_client(a.state_dir.as_deref().or(state_dir)).await?;
             let resp = client.transfers_list().await?;
-            print_transfers(&out, &resp.transfers)?;
+            print_transfers(global, &resp.transfers)?;
         }
-        Some(SendCommand::History(a)) => {
-            let out = Output::new(a.json);
-            let client = api_client(&a.state_dir).await?;
+        SendCommand::History(a) => {
+            let client = api_client(a.state_dir.as_deref().or(state_dir)).await?;
             let resp = client.transfers_history().await?;
-            print_transfers(&out, &resp.transfers)?;
+            print_transfers(global, &resp.transfers)?;
         }
-        Some(SendCommand::Config(a)) => {
-            let out = Output::new(a.json);
-            let client = api_client(&a.state_dir).await?;
+        SendCommand::Config(a) => {
+            let client = api_client(a.state_dir.as_deref().or(state_dir)).await?;
             let config = if a.consent.is_some() || a.inbox.is_some() || a.pin_blobs.is_some() {
                 let body = SendSetConfigRequest {
                     consent: a.consent,
@@ -122,73 +127,68 @@ pub async fn run(args: SendArgs) -> anyhow::Result<()> {
             } else {
                 client.send_config().await?
             };
-            print_send_config(&out, &config)?;
-        }
-        None => {
-            let path = args.path.context("usage: warp send <path> <target>")?;
-            let target = args.target.context("usage: warp send <path> <target>")?;
-            let out = Output::new(args.json);
-            let client = api_client(&args.state_dir).await?;
-            let body = SendFileRequest {
-                path,
-                target,
-                message: args.message,
-            };
-            let resp = client.transfers_send(&body).await?;
-            print_transfers(&out, &resp.transfers)?;
+            print_send_config(global, &config)?;
         }
     }
     Ok(())
 }
 
-async fn api_client(state_dir: &Option<String>) -> anyhow::Result<WarpClient> {
-    crate::client::cli::cmds::ipc_or_err(state_dir.as_deref()).await
+async fn api_client(state_dir: Option<&str>) -> anyhow::Result<WarpClient> {
+    crate::client::cli::cmds::ipc_or_err(state_dir).await
 }
 
-fn print_transfers(out: &Output, transfers: &[TransferInfo]) -> anyhow::Result<()> {
-    if out.json {
-        return out.print_json(transfers);
-    }
-    if transfers.is_empty() {
-        println!("(none)");
-        return Ok(());
-    }
-    for t in transfers {
-        let peer = t.peer_hostname.as_deref().unwrap_or(&t.peer_endpoint_id);
-        println!(
-            "{}\t{}\t{}\t{}\t{:.0}%\t{} → {}\t{}",
-            &t.transfer_id[..8.min(t.transfer_id.len())],
-            t.direction,
-            t.status,
-            t.file_name,
-            t.percent,
-            peer,
-            human_size(t.size),
-            t.inbox_path.clone().unwrap_or_default()
+fn print_transfers(global: &GlobalArgs, transfers: &[TransferInfo]) -> anyhow::Result<()> {
+    emit_output(global, &transfers, |fmt| {
+        if transfers.is_empty() {
+            println!("(none)");
+            return;
+        }
+        let mut t = Table::new(&["ID", "DIR", "STATUS", "FILE", "PROGRESS", "PEER", "SIZE"]);
+        for item in transfers {
+            let peer = item
+                .peer_hostname
+                .as_deref()
+                .unwrap_or(&item.peer_endpoint_id);
+            t.row([
+                &item.transfer_id[..8.min(item.transfer_id.len())],
+                item.direction.as_str(),
+                item.status.as_str(),
+                item.file_name.as_str(),
+                &format!("{:.0}%", item.percent),
+                peer,
+                &human_size(item.size),
+            ]);
+        }
+        t.print(fmt);
+    })
+}
+
+fn print_transfer(global: &GlobalArgs, tr: &TransferInfo) -> anyhow::Result<()> {
+    emit_output(global, tr, |fmt| {
+        print_kv(
+            &[
+                ("ID", tr.transfer_id.clone()),
+                ("Status", tr.status.clone()),
+                ("File", tr.file_name.clone()),
+                ("Direction", tr.direction.clone()),
+                ("Progress", format!("{:.0}%", tr.percent)),
+            ],
+            fmt,
         );
-    }
-    Ok(())
+    })
 }
 
-fn print_transfer(out: &Output, t: &TransferInfo) -> anyhow::Result<()> {
-    if out.json {
-        return out.print_json(t);
-    }
-    println!(
-        "{} {} {} ({}) {:.0}%",
-        t.transfer_id, t.status, t.file_name, t.direction, t.percent
-    );
-    Ok(())
-}
-
-fn print_send_config(out: &Output, c: &SendConfigInfo) -> anyhow::Result<()> {
-    if out.json {
-        return out.print_json(c);
-    }
-    println!("consent:    {}", c.consent);
-    println!("inbox:      {}", c.inbox_path);
-    println!("pin_blobs:  {}", c.pin_blobs);
-    Ok(())
+fn print_send_config(global: &GlobalArgs, c: &SendConfigInfo) -> anyhow::Result<()> {
+    emit_output(global, c, |fmt| {
+        print_kv(
+            &[
+                ("Consent", c.consent.clone()),
+                ("Inbox", c.inbox_path.clone()),
+                ("Pin blobs", c.pin_blobs.to_string()),
+            ],
+            fmt,
+        );
+    })
 }
 
 fn human_size(n: u64) -> String {

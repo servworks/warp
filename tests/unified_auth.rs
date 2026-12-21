@@ -633,6 +633,8 @@ fn client_config_permissions_symlink_and_url_security() {
             token: None,
             token_file: Some(tok_file),
             issuer: None,
+            credential_helper: None,
+            credential_key: None,
             insecure_http: false,
         },
     );

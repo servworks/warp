@@ -3,37 +3,14 @@ use std::path::PathBuf;
 
 use crate::server::common::local_api::PolicyOpRequest;
 use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand};
+use clap::Args;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 
 use crate::client::cli::cmds::ipc_or_err;
-use crate::client::cli::output::Output;
-
-#[derive(Subcommand, Debug)]
-pub enum PolicyCommand {
-    Validate(PolicyPathArgs),
-    Test(PolicyPathArgs),
-    Simulate(PolicySimulateArgs),
-    Fmt(PolicyPathArgs),
-    Export(PolicyExportArgs),
-    Diff(PolicyRemotePathArgs),
-    Apply(PolicyApplyArgs),
-    Drift(PolicyRemotePathArgs),
-    History(PolicyHistoryArgs),
-    Rollback(PolicyRollbackArgs),
-}
 
 #[derive(Args, Debug)]
 pub struct PolicyPathArgs {
     pub path: PathBuf,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct PolicyRemotePathArgs {
-    pub path: PathBuf,
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -43,22 +20,12 @@ pub struct PolicyApplyArgs {
     pub force: bool,
     #[arg(long)]
     pub base_revision: Option<String>,
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct PolicyHistoryArgs {
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct PolicyRollbackArgs {
     #[arg(long)]
     pub revision_id: String,
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -68,77 +35,54 @@ pub struct PolicySimulateArgs {
     pub from: String,
     #[arg(long)]
     pub to: String,
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct PolicyExportArgs {
     /// Local policy file for export, or omit for remote export
     pub path: Option<PathBuf>,
-    #[arg(long)]
-    pub format: Option<String>,
+    #[arg(long = "export-format")]
+    pub export_format: Option<String>,
     #[arg(long)]
     pub remote: bool,
-    #[arg(long)]
-    pub json: bool,
 }
 
-pub async fn run(command: PolicyCommand, state_dir: Option<&str>) -> Result<()> {
-    match command {
-        PolicyCommand::Validate(args) => {
-            run_op("validate", &args.path, &args, state_dir, None).await
-        }
-        PolicyCommand::Test(args) => run_op("test", &args.path, &args, state_dir, None).await,
-        PolicyCommand::Simulate(args) => {
-            run_op(
-                "simulate",
-                &args.path,
-                &args,
-                state_dir,
-                Some((&args.from, &args.to)),
-            )
-            .await
-        }
-        PolicyCommand::Fmt(args) => run_fmt(args, state_dir).await,
-        PolicyCommand::Export(args) => run_export(args, state_dir).await,
-        PolicyCommand::Diff(args) => run_op("diff", &args.path, &args, state_dir, None).await,
-        PolicyCommand::Apply(args) => run_apply(args, state_dir).await,
-        PolicyCommand::Drift(args) => run_op("drift", &args.path, &args, state_dir, None).await,
-        PolicyCommand::History(args) => run_history(args, state_dir).await,
-        PolicyCommand::Rollback(args) => run_rollback(args, state_dir).await,
-    }
-}
-
-async fn run_op(
-    op: &str,
-    path: &PathBuf,
-    json_args: &impl PolicyJsonArgs,
+pub async fn run_validate(
+    args: PolicyPathArgs,
     state_dir: Option<&str>,
-    simulate: Option<(&str, &str)>,
+    global: &GlobalArgs,
 ) -> Result<()> {
-    let out = Output::new(json_args.json_flag());
-    let (path_contents, path_name) = read_policy_path(path)?;
-    let client = ipc_or_err(state_dir).await?;
-    let req = PolicyOpRequest {
-        op: op.into(),
-        path_contents: Some(path_contents),
-        path_name: Some(path_name),
-        format: None,
-        from: simulate.map(|(f, _)| f.to_string()),
-        to: simulate.map(|(_, t)| t.to_string()),
-        force: None,
-        base_revision: None,
-        revision_id: None,
-        json: json_args.json_flag(),
-    };
-    let payload = client.policy_op(&req).await?;
-    print_policy_result(op, &out, &payload.data)?;
-    Ok(())
+    run_op("validate", &args.path, state_dir, None, global).await
 }
 
-async fn run_fmt(args: PolicyPathArgs, state_dir: Option<&str>) -> Result<()> {
-    let out = Output::new(args.json);
+pub async fn run_test(
+    args: PolicyPathArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> Result<()> {
+    run_op("test", &args.path, state_dir, None, global).await
+}
+
+pub async fn run_simulate(
+    args: PolicySimulateArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> Result<()> {
+    run_op(
+        "simulate",
+        &args.path,
+        state_dir,
+        Some((&args.from, &args.to)),
+        global,
+    )
+    .await
+}
+
+pub async fn run_fmt(
+    args: PolicyPathArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> Result<()> {
     let (path_contents, path_name) = read_policy_path(&args.path)?;
     let client = ipc_or_err(state_dir).await?;
     let req = PolicyOpRequest {
@@ -151,7 +95,7 @@ async fn run_fmt(args: PolicyPathArgs, state_dir: Option<&str>) -> Result<()> {
         force: None,
         base_revision: None,
         revision_id: None,
-        json: args.json,
+        json: global.is_json(),
     };
     let payload = client.policy_op(&req).await?;
     let formatted = payload
@@ -165,16 +109,16 @@ async fn run_fmt(args: PolicyPathArgs, state_dir: Option<&str>) -> Result<()> {
         args.path.clone()
     };
     fs::write(&out_path, formatted).with_context(|| format!("write {}", out_path.display()))?;
-    if out.json {
-        out.print_json(&payload.data)?;
-    } else {
-        println!("formatted {}", out_path.display());
-    }
-    Ok(())
+    emit_output(global, &payload.data, |fmt| {
+        print_kv(&[("Formatted", out_path.display().to_string())], fmt);
+    })
 }
 
-async fn run_export(args: PolicyExportArgs, state_dir: Option<&str>) -> Result<()> {
-    let out = Output::new(args.json);
+pub async fn run_export(
+    args: PolicyExportArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let (path_contents, path_name) = if let Some(path) = &args.path {
         let (contents, name) = read_policy_path(path)?;
@@ -188,18 +132,16 @@ async fn run_export(args: PolicyExportArgs, state_dir: Option<&str>) -> Result<(
         op: "export".into(),
         path_contents,
         path_name,
-        format: args.format,
+        format: args.export_format,
         from: None,
         to: None,
         force: None,
         base_revision: None,
         revision_id: None,
-        json: args.json,
+        json: global.is_json(),
     };
     let payload = client.policy_op(&req).await?;
-    if out.json {
-        out.print_json(&payload.data)?;
-    } else {
+    emit_output(global, &payload.data, |_| {
         let content = payload
             .data
             .get("content")
@@ -207,12 +149,14 @@ async fn run_export(args: PolicyExportArgs, state_dir: Option<&str>) -> Result<(
             .map(|s| s.to_string())
             .unwrap_or_else(|| serde_json::to_string_pretty(&payload.data).unwrap_or_default());
         print!("{content}");
-    }
-    Ok(())
+    })
 }
 
-async fn run_apply(args: PolicyApplyArgs, state_dir: Option<&str>) -> Result<()> {
-    let out = Output::new(args.json);
+pub async fn run_apply(
+    args: PolicyApplyArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> Result<()> {
     let (path_contents, path_name) = read_policy_path(&args.path)?;
     let client = ipc_or_err(state_dir).await?;
     let req = PolicyOpRequest {
@@ -225,46 +169,23 @@ async fn run_apply(args: PolicyApplyArgs, state_dir: Option<&str>) -> Result<()>
         force: Some(args.force),
         base_revision: args.base_revision,
         revision_id: None,
-        json: args.json,
+        json: global.is_json(),
     };
     let payload = client.policy_op(&req).await?;
     if payload.data.get("conflict").and_then(|v| v.as_bool()) == Some(true) {
-        if out.json {
-            out.print_json(&payload.data)?;
-        } else {
+        emit_output(global, &payload.data, |_| {
             eprintln!("drift detected - re-run with --force to overwrite");
-            if let Some(body) = payload.data.get("body") {
-                println!("{}", serde_json::to_string_pretty(body)?);
-            }
-        }
-        std::process::exit(1);
+        })?;
+        bail!("409 conflict: policy drift detected");
     }
-    print_policy_result("apply", &out, &payload.data)?;
-    Ok(())
+    print_policy_result("apply", global, &payload.data)
 }
 
-async fn run_history(args: PolicyHistoryArgs, state_dir: Option<&str>) -> Result<()> {
-    let out = Output::new(args.json);
-    let client = ipc_or_err(state_dir).await?;
-    let req = PolicyOpRequest {
-        op: "history".into(),
-        path_contents: None,
-        path_name: None,
-        format: None,
-        from: None,
-        to: None,
-        force: None,
-        base_revision: None,
-        revision_id: None,
-        json: args.json,
-    };
-    let payload = client.policy_op(&req).await?;
-    print_policy_result("history", &out, &payload.data)?;
-    Ok(())
-}
-
-async fn run_rollback(args: PolicyRollbackArgs, state_dir: Option<&str>) -> Result<()> {
-    let out = Output::new(args.json);
+pub async fn run_rollback(
+    args: PolicyRollbackArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let req = PolicyOpRequest {
         op: "rollback".into(),
@@ -276,14 +197,38 @@ async fn run_rollback(args: PolicyRollbackArgs, state_dir: Option<&str>) -> Resu
         force: None,
         base_revision: None,
         revision_id: Some(args.revision_id),
-        json: args.json,
+        json: global.is_json(),
     };
     let payload = client.policy_op(&req).await?;
-    print_policy_result("rollback", &out, &payload.data)?;
-    Ok(())
+    print_policy_result("rollback", global, &payload.data)
 }
 
-fn read_policy_path(path: &PathBuf) -> Result<(String, String)> {
+async fn run_op(
+    op: &str,
+    path: &PathBuf,
+    state_dir: Option<&str>,
+    simulate: Option<(&str, &str)>,
+    global: &GlobalArgs,
+) -> Result<()> {
+    let (path_contents, path_name) = read_policy_path(path)?;
+    let client = ipc_or_err(state_dir).await?;
+    let req = PolicyOpRequest {
+        op: op.into(),
+        path_contents: Some(path_contents),
+        path_name: Some(path_name),
+        format: None,
+        from: simulate.map(|(f, _)| f.to_string()),
+        to: simulate.map(|(_, t)| t.to_string()),
+        force: None,
+        base_revision: None,
+        revision_id: None,
+        json: global.is_json(),
+    };
+    let payload = client.policy_op(&req).await?;
+    print_policy_result(op, global, &payload.data)
+}
+
+pub fn read_policy_path(path: &PathBuf) -> Result<(String, String)> {
     if path.is_file() {
         let content =
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -323,44 +268,18 @@ fn read_policy_path(path: &PathBuf) -> Result<(String, String)> {
     bail!("path not found: {}", path.display())
 }
 
-fn print_policy_result(op: &str, out: &Output, data: &serde_json::Value) -> Result<()> {
-    if out.json {
-        out.print_json(data)?;
-        return Ok(());
-    }
-    match op {
+fn print_policy_result(op: &str, global: &GlobalArgs, data: &serde_json::Value) -> Result<()> {
+    emit_output(global, data, |fmt| match op {
         "validate" => {
             let valid = data.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
-            if valid {
-                let hash = data.get("hash").and_then(|v| v.as_str()).unwrap_or("?");
-                println!("policy: ok (hash {hash})");
-                if let Some(warnings) = data.get("warnings").and_then(|v| v.as_array()) {
-                    for w in warnings {
-                        let msg = w.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                        let path = w
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(|p| format!(" [{p}]"))
-                            .unwrap_or_default();
-                        eprintln!("warning{path}: {msg}");
-                    }
-                }
-            } else {
-                if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
-                    for e in errors {
-                        let msg = e.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                        let path = e
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(|p| format!(" [{p}]"))
-                            .unwrap_or_default();
-                        eprintln!("error{path}: {msg}");
-                    }
-                    std::process::exit(1);
-                }
-            }
+            let hash = data.get("hash").and_then(|v| v.as_str()).unwrap_or("-");
+            print_kv(
+                &[("Valid", valid.to_string()), ("Hash", hash.to_owned())],
+                fmt,
+            );
         }
         "test" => {
+            let mut t = Table::new(&["CASE", "STATUS", "MESSAGE"]);
             if let Some(results) = data.get("results").and_then(|v| v.as_array()) {
                 for case in results {
                     let name = case.get("name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -368,65 +287,18 @@ fn print_policy_result(op: &str, out: &Output, data: &serde_json::Value) -> Resu
                         .get("passed")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    if passed {
-                        println!("PASS  {name}");
-                    } else {
-                        let msg = case
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .map(|m| format!(" - {m}"))
-                            .unwrap_or_default();
-                        eprintln!("FAIL  {name}{msg}");
-                    }
+                    let msg = case.get("message").and_then(|v| v.as_str()).unwrap_or("-");
+                    t.row([name, if passed { "PASS" } else { "FAIL" }, msg]);
                 }
             }
-            let passed = data.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
-            let failed = data.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
-            println!("\n{passed} passed, {failed} failed");
-            if failed > 0 {
-                std::process::exit(1);
-            }
+            t.print(fmt);
         }
         "simulate" => {
             let verdict = data.get("verdict").and_then(|v| v.as_str()).unwrap_or("?");
-            println!("verdict: {verdict}");
-            if let Some(rules) = data.get("matched_rules").and_then(|v| v.as_array()) {
-                if rules.is_empty() {
-                    println!("matched: (none)");
-                } else {
-                    let names: Vec<_> = rules.iter().filter_map(|r| r.as_str()).collect();
-                    println!("matched: {}", names.join(", "));
-                }
-            }
-        }
-        "apply" | "rollback" => {
-            println!("{op}: {data}");
+            print_kv(&[("Verdict", verdict.to_owned())], fmt);
         }
         _ => {
-            println!("{}", serde_json::to_string_pretty(data)?);
+            print_kv(&[(op, data.to_string())], fmt);
         }
-    }
-    Ok(())
-}
-
-trait PolicyJsonArgs {
-    fn json_flag(&self) -> bool;
-}
-
-impl PolicyJsonArgs for PolicyPathArgs {
-    fn json_flag(&self) -> bool {
-        self.json
-    }
-}
-
-impl PolicyJsonArgs for PolicyRemotePathArgs {
-    fn json_flag(&self) -> bool {
-        self.json
-    }
-}
-
-impl PolicyJsonArgs for PolicySimulateArgs {
-    fn json_flag(&self) -> bool {
-        self.json
-    }
+    })
 }

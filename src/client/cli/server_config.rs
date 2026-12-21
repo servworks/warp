@@ -119,7 +119,10 @@ pub fn resolve_server_with_env(
                     .or(cfg.default_server.as_deref())
                     .and_then(|name| cfg.servers.get(name));
                 match selected_entry {
-                    Some(entry) if urls_same_origin(&url, &entry.url) => entry.resolved_token()?,
+                    Some(entry) if urls_same_origin(&url, &entry.url) => {
+                        let name = ctx.server.as_deref().or(cfg.default_server.as_deref());
+                        entry.resolved_token_for(Some(WARP_APP), name)?
+                    }
                     _ => None,
                 }
             }
@@ -145,7 +148,7 @@ pub fn resolve_server_with_env(
     let url = validate_server_url(entry.url.as_str(), insecure)?;
     let token = match env_token {
         Some(t) => Some(t),
-        None => entry.resolved_token()?,
+        None => entry.resolved_token_for(Some(WARP_APP), Some(&name))?,
     };
     Ok(ResolvedServer {
         name,
@@ -217,26 +220,21 @@ pub fn save_server_login_with_issuer(
 ) -> Result<PathBuf> {
     let cfg_path = resolve_config_path(ctx.config_path.as_deref())?;
     let mut cfg = ClientConfig::load(&cfg_path)?;
-    if let (Some(iss), Some(tok)) = (issuer.as_deref(), token.as_deref())
-        && !iss.trim().is_empty()
-        && !tok.trim().is_empty()
-    {
-        let _ = oath::client::OathSessionStore::save_default_jwt(iss, tok);
-    }
-    cfg.servers.insert(
-        name.to_string(),
-        ServerProfile {
-            url: url.clone(),
-            token,
-            token_file: None,
-            issuer,
-            insecure_http,
-        },
-    );
+    let mut prof = ServerProfile::new(url.clone(), None, insecure_http)?;
+    prof.issuer = issuer.clone();
+    cfg.servers.insert(name.to_string(), prof);
     if set_default || cfg.default_server.is_none() {
         cfg.default_server = Some(name.to_string());
     }
     save_client_config(&cfg, &cfg_path)?;
+    if let Some(tok) = token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let store = oath::credentials::CredentialStore::new(cfg.credential_helper.as_ref());
+        store.set_profile_token(WARP_APP.name, name, None, tok, Some(url.as_str()))?;
+        if let Some(iss) = issuer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = store.set_issuer_session(iss, tok);
+            let _ = oath::client::OathSessionStore::save_default_jwt(iss, tok);
+        }
+    }
     Ok(cfg_path)
 }
 

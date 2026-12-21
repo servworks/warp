@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod admin_api;
 mod audit;
 mod auth;
 pub mod ca_crypto;
@@ -114,8 +115,10 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let audit_config = AuditConfig::from_env().context("audit config")?;
     let hmac_key = audit_config.hmac_key.clone();
 
-    let sinks: Vec<Box<dyn AuditSink>> =
-        vec![Box::new(SqliteAuditSink::new(pool.clone(), hmac_key))];
+    let sinks: Vec<Box<dyn AuditSink>> = vec![Box::new(SqliteAuditSink::new(
+        pool.clone(),
+        hmac_key.clone(),
+    ))];
 
     let mut streams: Vec<Box<dyn AuditStream>> = Vec::new();
     if let Some(url) = audit_config.webhook_url.clone() {
@@ -140,7 +143,8 @@ pub async fn run_serve(mut args: ServeArgs) -> anyhow::Result<()> {
             audit,
         )
         .with_s3(s3_client)
-        .with_tls(file_cfg.tls.clone()),
+        .with_tls(file_cfg.tls.clone())
+        .with_audit_hmac_key(hmac_key),
     );
 
     if let Some(rev_url) = state.user_auth.revocations_url.clone() {

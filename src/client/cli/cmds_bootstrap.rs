@@ -9,6 +9,8 @@ use crate::server::common::local_api::{
 };
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
+use oath::cli::{GlobalArgs, emit_output, print_kv};
+use serde_json::json;
 
 use crate::client::api::WarpClient;
 use crate::client::cli::cmds::ipc_or_err;
@@ -26,9 +28,14 @@ pub struct EnrollArgs {
         default_value = "http://127.0.0.1:8080"
     )]
     pub control_url: String,
-    #[arg(long, env = "WARP_ENROLL_TOKEN", conflicts_with = "org")]
-    pub token: Option<String>,
-    #[arg(long, env = "WARP_ORG_SLUG", conflicts_with = "token")]
+    /// Enrollment token (also accepts global --token or WARP_ENROLL_TOKEN)
+    #[arg(
+        long = "enroll-token",
+        env = "WARP_ENROLL_TOKEN",
+        conflicts_with = "org"
+    )]
+    pub enroll_token: Option<String>,
+    #[arg(long, env = "WARP_ORG_SLUG", conflicts_with = "enroll_token")]
     pub org: Option<String>,
     #[arg(long, env = "WARP_NETWORK")]
     pub network: Option<String>,
@@ -143,13 +150,21 @@ pub struct LogoutArgs {
     pub state_dir: Option<String>,
 }
 
-pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn run_enroll(
+    args: EnrollArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = crate::client::cli::cmds::ensure_daemon_running(state_dir, "enroll").await?;
     crate::client::service::ensure_admin()?;
     let labels = parse_labels(&args)?;
+    let token = args.enroll_token.or_else(|| global.token.clone());
+    if token.is_some() && args.org.is_some() {
+        bail!("cannot specify both an enrollment token and --org");
+    }
     let body = LocalEnrollRequest {
         control_url: args.control_url,
-        token: args.token,
+        token,
         org: args.org,
         network: args.network,
         hostname: args.hostname,
@@ -161,9 +176,14 @@ pub async fn run_enroll(args: EnrollArgs, state_dir: Option<&str>) -> anyhow::Re
         dashboard_url: args.dashboard_url,
     };
     let resp = client.enroll(&body).await?;
-    println!("{}", resp.message);
     wait_for_managed_network_ready(90).await?;
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
 async fn wait_for_managed_network_ready(secs: u64) -> anyhow::Result<()> {
@@ -185,7 +205,11 @@ async fn wait_for_managed_network_ready(secs: u64) -> anyhow::Result<()> {
     ))
 }
 
-pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn run_reset(
+    args: ResetArgs,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     crate::client::service::ensure_admin()?;
 
     let targets: Vec<std::path::PathBuf> = if let Some(dir) = state_dir {
@@ -203,50 +227,56 @@ pub async fn run_reset(args: ResetArgs, state_dir: Option<&str>) -> anyhow::Resu
     };
 
     if !args.yes {
-        eprintln!("Re-run with --yes to wipe:");
-        for dir in &targets {
-            eprintln!("  {}", dir.display());
-        }
-        return Ok(());
+        let dirs: Vec<String> = targets.iter().map(|d| d.display().to_string()).collect();
+        return emit_output(
+            global,
+            &json!({ "wiped": false, "confirm_required": true, "targets": dirs }),
+            |_| {
+                eprintln!("Re-run with --yes to wipe:");
+                for dir in &targets {
+                    eprintln!("  {}", dir.display());
+                }
+            },
+        );
     }
 
-    // Daemon holds open files under the state dir; stop it before wiping.
     match crate::client::service::stop_for_reset() {
-        Ok(()) => {
-            if crate::client::service::probe().installed {
-                println!("Stopped warp service.");
+        Ok(()) => {}
+        Err(e) => {
+            if !global.is_json() {
+                eprintln!("warning: could not stop service before reset: {e:#}");
             }
         }
-        Err(e) => {
-            eprintln!("warning: could not stop service before reset: {e:#}");
-        }
     }
-    // Give the process a moment to release file handles.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    let mut wiped_any = false;
+    let mut wiped = Vec::new();
     for dir in &targets {
         if !dir.exists() {
             continue;
         }
-        // Preserve `bin/` (staged service binaries under %ProgramData%\warp\bin).
         crate::client::service::wipe_state_dir(dir)
             .with_context(|| format!("wipe {}", dir.display()))?;
-        println!("Wiped {}", dir.display());
-        wiped_any = true;
-    }
-    if !wiped_any {
-        println!("Nothing to wipe.");
+        wiped.push(dir.display().to_string());
     }
 
-    // Restart so Local API cold-boots into idle bootstrap (mode=idle / enroll).
-    if crate::client::service::probe().installed {
-        match crate::client::service::start(state_dir) {
-            Ok(()) => println!("Started warp service."),
-            Err(e) => eprintln!("warning: could not start service after reset: {e:#}"),
-        }
+    if crate::client::service::probe().installed
+        && let Err(e) = crate::client::service::start(state_dir)
+        && !global.is_json()
+    {
+        eprintln!("warning: could not start service after reset: {e:#}");
     }
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "wiped": !wiped.is_empty(), "paths": wiped }),
+        |fmt| {
+            if wiped.is_empty() {
+                print_kv(&[("Status", "nothing to wipe".into())], fmt);
+            } else {
+                print_kv(&[("Wiped", wiped.join(", "))], fmt);
+            }
+        },
+    )
 }
 
 pub async fn run_login(
@@ -351,58 +381,103 @@ pub async fn run_logout(args: LogoutArgs, state_dir: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
-pub async fn device_labels_set(pairs: &[String], state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn device_labels_set(
+    pairs: &[String],
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let labels = parse_label_pairs(pairs)?;
     let resp = client
         .device_labels_set(&DeviceLabelRequest { labels })
         .await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
-pub async fn device_labels_delete(key: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn device_labels_delete(
+    key: &str,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client
         .device_labels_delete(&DeviceLabelDeleteRequest {
             key: key.to_string(),
         })
         .await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
-pub async fn device_tags_add(tag: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn device_tags_add(
+    tag: &str,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client
         .device_tags_add(&DeviceTagAddRequest {
             tag: tag.to_string(),
         })
         .await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
-pub async fn device_tags_remove(tag: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn device_tags_remove(
+    tag: &str,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client
         .device_tags_remove(&DeviceTagRemoveRequest {
             tag: tag.to_string(),
         })
         .await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
-pub async fn device_expiry(duration: &str, state_dir: Option<&str>) -> anyhow::Result<()> {
+pub async fn device_expiry(
+    duration: &str,
+    state_dir: Option<&str>,
+    global: &GlobalArgs,
+) -> anyhow::Result<()> {
     let client = ipc_or_err(state_dir).await?;
     let resp = client
         .device_expiry(&DeviceExpiryRequest {
             duration: duration.to_string(),
         })
         .await?;
-    println!("{}", resp.message);
-    Ok(())
+    emit_output(
+        global,
+        &json!({ "ok": true, "message": resp.message }),
+        |fmt| {
+            print_kv(&[("Status", resp.message.clone())], fmt);
+        },
+    )
 }
 
 fn parse_labels(args: &EnrollArgs) -> anyhow::Result<Option<HashMap<String, String>>> {
